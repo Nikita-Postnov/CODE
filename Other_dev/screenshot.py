@@ -4958,6 +4958,8 @@ def _run_selection(overlay: SelectionOverlay) -> Optional[QRect]:
 
     overlay.selection_made = on_sel
     overlay.begin()
+    if not overlay.isVisible():
+        return None
 
     def watchdog():
         if not overlay.isVisible() and ev.isRunning():
@@ -9025,7 +9027,7 @@ class Launcher(QMainWindow):
 
     def hotkey_capture(self, mode: str = SelectionOverlay.MODE_SHOT):
         """PrintScreen: сразу выделение области (режим можно сменить на запись/текст)."""
-        if self._quick_capture_pending:
+        if self._quick_capture_pending or _capture_in_progress:
             return
         # Из обработчика нативного события запускать вложенный цикл нельзя —
         # уходим через таймер. Если лаунчер на экране, сначала прячем его.
@@ -9455,7 +9457,7 @@ def _snipping_owns_printscreen() -> Optional[bool]:
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Keyboard") as key:
-            value, _ = winreg.QueryValueEx(key, "PrintScreenKeyForSnipping")
+            value, _ = winreg.QueryValueEx(key, "PrintScreenKeyForSnippingEnabled")
             return bool(value)
     except FileNotFoundError:
         # Нет значения: в свежих сборках Windows 11 это означает «включено».
@@ -9553,6 +9555,7 @@ class _WinHotkey(QAbstractNativeEventFilter):
         self._hook_thread: Optional[threading.Thread] = None
         self._hook_tid = 0
         self._pressed = False
+        self._hook_stop = threading.Event()
         self._last_fire = 0.0
         self._bridge = _HookBridge(self._fire, self._fire_ocr)
 
@@ -9580,6 +9583,10 @@ class _WinHotkey(QAbstractNativeEventFilter):
         u.GetMessageW.restype = wintypes.BOOL
         u.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostThreadMessageW.restype = wintypes.BOOL
+        u.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        u.SetTimer.restype = ctypes.c_size_t
+        u.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        u.KillTimer.restype = wintypes.BOOL
 
         snipping = _snipping_owns_printscreen()
         if snipping:
@@ -9615,6 +9622,11 @@ class _WinHotkey(QAbstractNativeEventFilter):
             app.installNativeEventFilter(self)
             setattr(app, "_global_hotkey_filter", self)
         self.report.append("активны: " + (", ".join(self._keys) or "ничего"))
+        self._hook_watchdog = QTimer(app)
+        self._hook_watchdog.setInterval(5000)
+        self._hook_watchdog.timeout.connect(self._check_hook_thread)
+        self._hook_watchdog.start()
+        app.aboutToQuit.connect(self.unregister)
 
     # ── регистрация ──
     def _register(self, ident: int, mods: int, vk: int, desc: str) -> bool:
@@ -9640,23 +9652,37 @@ class _WinHotkey(QAbstractNativeEventFilter):
 
         def run():
             self._hook_tid = int(self._k32.GetCurrentThreadId())
-            proc = self._HOOKPROC(self._on_key)   # ссылка обязательна, иначе GC
-            hook = self._u32.SetWindowsHookExW(WH_KEYBOARD_LL, proc,
-                                               self._k32.GetModuleHandleW(None), 0)
-            if not hook:
-                result["err"] = ctypes.get_last_error()
-                ready.set()
-                return
+            proc = self._HOOKPROC(self._on_key)
             self._hook_proc = proc
-            self._hook = hook
-            result["ok"] = True
-            ready.set()
-            msg = wintypes.MSG()
-            # LL-хук вызывается внутри GetMessage этого потока; выход — по WM_QUIT.
-            while self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                pass
-            self._u32.UnhookWindowsHookEx(hook)
-            self._hook = None
+            timer = 0
+            try:
+                # A thread timer creates the message queue before shutdown can post WM_QUIT.
+                timer = self._u32.SetTimer(None, 0, 30000, None)
+                if not timer:
+                    result["err"] = ctypes.get_last_error()
+                    return
+                result["ok"] = self._refresh_hook()
+                if not result["ok"]:
+                    result["err"] = ctypes.get_last_error()
+                ready.set()
+                msg = wintypes.MSG()
+                while not self._hook_stop.is_set():
+                    if self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
+                        break
+                    if msg.message == 0x0113 and msg.wParam == timer:
+                        # Windows may silently remove a timed-out LL hook.
+                        # Renew on its own message thread, never while PrtSc is held.
+                        if not self._u32.GetAsyncKeyState(VK_SNAPSHOT) & 0x8000:
+                            self._refresh_hook()
+            finally:
+                ready.set()
+                if timer:
+                    self._u32.KillTimer(None, timer)
+                if self._hook:
+                    self._u32.UnhookWindowsHookEx(self._hook)
+                self._hook = None
+                self._hook_proc = None
+                self._hook_tid = 0
 
         self._hook_thread = threading.Thread(target=run, name="kbd-ll-hook", daemon=True)
         self._hook_thread.start()
@@ -9666,6 +9692,24 @@ class _WinHotkey(QAbstractNativeEventFilter):
             return False
         self.report.append("хук клавиатуры: ок (отдельный поток)")
         return True
+
+    def _refresh_hook(self) -> bool:
+        old = self._hook
+        new = self._u32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, self._hook_proc, self._k32.GetModuleHandleW(None), 0)
+        if not new:
+            return False
+        self._hook = new
+        self._pressed = False
+        if old:
+            self._u32.UnhookWindowsHookEx(old)
+        return True
+
+    def _check_hook_thread(self):
+        if self._hook_stop.is_set():
+            return
+        if self._hook_thread is None or not self._hook_thread.is_alive():
+            self._install_hook()
 
     def _shift_only_down(self) -> bool:
         ks = self._u32.GetAsyncKeyState
@@ -9695,7 +9739,6 @@ class _WinHotkey(QAbstractNativeEventFilter):
                         and not info.flags & LLKHF_INJECTED
                         and int(w_param) in (WM_KEYDOWN, WM_SYSKEYDOWN)
                         and not self._modifiers_down()):
-                    log.info("hook: vk=0xFF scan=0 (PrtSc этой клавиатуры) -> fire")
                     self._bridge.fired.emit()
                 elif (info.vkCode == VK_OEM_PRTSC_ALT and info.scanCode == 0
                         and not info.flags & LLKHF_INJECTED
@@ -9703,21 +9746,19 @@ class _WinHotkey(QAbstractNativeEventFilter):
                         and self._shift_only_down()):
                     # Shift+PrtSc на клавиатуре, которая шлёт vk=0xFF: RegisterHotKey
                     # его не увидит, поэтому распознавание текста запускаем отсюда.
-                    log.info("hook: Shift + vk=0xFF -> ocr")
                     self._bridge.fired_ocr.emit()
                 elif info.vkCode == VK_SNAPSHOT:
                     mods = self._modifiers_down()
                     swallow, fire, self._pressed = _ll_printscreen_action(
                         info.vkCode, int(w_param), info.flags, mods, self._pressed)
-                    log.info("hook: PrintScreen msg=0x%X flags=0x%X mods=%s -> swallow=%s fire=%s",
-                             int(w_param), int(info.flags), mods, swallow, fire)
                     if fire:
                         # Мы в потоке хука: в главный поток Qt — через queued-сигнал.
                         self._bridge.fired.emit()
                     if swallow:
                         return 1
         except Exception:
-            logging.getLogger(__name__).error("keyboard hook failed:\n%s", traceback.format_exc())
+            # Never block the low-level hook on file or console logging.
+            pass
         return self._u32.CallNextHookEx(None, n_code, w_param, l_param)
 
     def _fire(self):
@@ -9779,10 +9820,13 @@ class _WinHotkey(QAbstractNativeEventFilter):
         return self._ocr_keys[0] if self._ocr_keys else ""
 
     def unregister(self):
+        self._hook_stop.set()
+        self._hook_watchdog.stop()
         if self._hook_thread is not None and self._hook_thread.is_alive() and self._hook_tid:
             self._u32.PostThreadMessageW(self._hook_tid, WM_QUIT, 0, 0)
             self._hook_thread.join(1.0)
-        self._hook_thread = None
+        if self._hook_thread is not None and not self._hook_thread.is_alive():
+            self._hook_thread = None
         for ident in self._ids:
             self._u32.UnregisterHotKey(None, ident)
         self._ids = []
