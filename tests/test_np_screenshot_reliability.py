@@ -428,5 +428,82 @@ class StartupNotificationsTests(unittest.TestCase):
         self.assertIn("PrintScreen занят", tray.showMessage.call_args.args[1])
 
 
+
+
+class PrintScreenHookRecoveryTests(unittest.TestCase):
+    def make_hook(self, old=123, new=456):
+        u32 = Mock()
+        u32.SetWindowsHookExW.return_value = new
+        k32 = Mock()
+        return SimpleNamespace(_hook=old, _hook_proc=object(), _u32=u32,
+                               _k32=k32, _pressed=True)
+
+    def test_refresh_replaces_hook_and_clears_stuck_key(self):
+        h = self.make_hook()
+        self.assertTrue(shot._WinHotkey._refresh_hook(h))
+        self.assertEqual(h._hook, 456)
+        self.assertFalse(h._pressed)
+        h._u32.UnhookWindowsHookEx.assert_called_once_with(123)
+
+    def test_refresh_failure_preserves_existing_hook(self):
+        h = self.make_hook(new=0)
+        self.assertFalse(shot._WinHotkey._refresh_hook(h))
+        self.assertEqual(h._hook, 123)
+        h._u32.UnhookWindowsHookEx.assert_not_called()
+
+    def test_refresh_can_recover_missing_hook(self):
+        h = self.make_hook(old=None)
+        self.assertTrue(shot._WinHotkey._refresh_hook(h))
+        h._u32.UnhookWindowsHookEx.assert_not_called()
+
+    def test_watchdog_restarts_dead_thread(self):
+        h = SimpleNamespace(_hook_stop=Mock(), _hook_thread=Mock(),
+                            _install_hook=Mock())
+        h._hook_stop.is_set.return_value = False
+        h._hook_thread.is_alive.return_value = False
+        shot._WinHotkey._check_hook_thread(h)
+        h._install_hook.assert_called_once()
+
+    def test_watchdog_does_not_duplicate_live_thread(self):
+        h = SimpleNamespace(_hook_stop=Mock(), _hook_thread=Mock(),
+                            _install_hook=Mock())
+        h._hook_stop.is_set.return_value = False
+        h._hook_thread.is_alive.return_value = True
+        shot._WinHotkey._check_hook_thread(h)
+        h._install_hook.assert_not_called()
+
+    def test_watchdog_does_not_restart_after_shutdown(self):
+        h = SimpleNamespace(_hook_stop=Mock(), _hook_thread=None,
+                            _install_hook=Mock())
+        h._hook_stop.is_set.return_value = True
+        shot._WinHotkey._check_hook_thread(h)
+        h._install_hook.assert_not_called()
+
+    def test_press_repeat_release(self):
+        action = shot._ll_printscreen_action
+        key = shot.VK_SNAPSHOT
+        self.assertEqual(action(key, shot.WM_KEYDOWN, 0, False, False),
+                         (True, True, True))
+        self.assertEqual(action(key, shot.WM_KEYDOWN, 0, False, True),
+                         (True, False, True))
+        self.assertEqual(action(key, shot.WM_KEYUP, 0, False, True),
+                         (True, False, False))
+
+    def test_release_only_and_modified_key(self):
+        action = shot._ll_printscreen_action
+        key = shot.VK_SNAPSHOT
+        self.assertEqual(action(key, shot.WM_KEYUP, 0, False, False),
+                         (True, True, False))
+        self.assertEqual(action(key, shot.WM_KEYDOWN, 0, True, False),
+                         (False, False, False))
+
+    def test_no_visible_overlay_does_not_enter_nested_event_loop(self):
+        overlay = Mock()
+        overlay.isVisible.return_value = False
+        with patch.object(shot, "QEventLoop") as loop:
+            self.assertIsNone(shot._run_selection(overlay))
+            loop.return_value.exec.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
