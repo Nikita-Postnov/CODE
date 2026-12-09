@@ -6,6 +6,7 @@ on:
     paths:
       - "Other_dev/screenshot.py"
       - "tests/test_np_screenshot_reliability.py"
+      - "tests/test_np_screenshot_win32_integration.py"
       - "tests/test_np_screenshot_window_capture.py"
       - "tests/test_np_screenshot_window_recording.py"
       - "tests/test_np_screenshot_capture_choices.py"
@@ -18,6 +19,7 @@ on:
     paths:
       - "Other_dev/screenshot.py"
       - "tests/test_np_screenshot_reliability.py"
+      - "tests/test_np_screenshot_win32_integration.py"
       - "tests/test_np_screenshot_window_capture.py"
       - "tests/test_np_screenshot_window_recording.py"
       - "tests/test_np_screenshot_capture_choices.py"
