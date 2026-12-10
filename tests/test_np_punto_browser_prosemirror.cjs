@@ -184,8 +184,9 @@ function fixture(parts, position = "element-caret", overrides = {}) {
             return true;
         },
     };
+    const sentLayoutMessages = [];
     const chrome = {
-        runtime: { lastError: null },
+        runtime: { lastError: null, sendMessage(message, callback) { sentLayoutMessages.push(message); callback?.({ok:true,status:"switched"}); } },
         storage: {
             local: {
                 get(defaults, callback) { callback({ ...defaults, enabled: false, ...overrides }); },
@@ -200,7 +201,7 @@ function fixture(parts, position = "element-caret", overrides = {}) {
         Node: { TEXT_NODE: 3 },
         setTimeout(callback) { pendingTimers.push(callback); return pendingTimers.length; },
     });
-    function key(key, modifiers = {}) {
+    function key(key, modifiers = {}, type = "keydown") {
         let prevented = false;
         const event = {
             target: paragraph,
@@ -215,7 +216,7 @@ function fixture(parts, position = "element-caret", overrides = {}) {
             preventDefault() { prevented = true; },
             stopPropagation() {},
         };
-        for (const callback of callbacks.get("keydown") || []) callback(event);
+        for (const callback of callbacks.get(type) || []) callback(event);
         return prevented;
     }
     function typeSeparator(separator, nativeSeparator = separator) {
@@ -252,7 +253,8 @@ function fixture(parts, position = "element-caret", overrides = {}) {
     function flushTimers() {
         while (pendingTimers.length) pendingTimers.shift()();
     }
-    return { paragraph, selection, key, typeSeparator, flushTimers,
+    return { paragraph, selection, key, typeSeparator, flushTimers, sentLayoutMessages,
+        release: (name, modifiers = {}) => key(name, modifiers, "keyup"),
         getText: () => textContent(paragraph) };
 }
 
@@ -331,4 +333,24 @@ test("ChatGPT custom rules remain inactive when disabled in settings", () => {
     assert.equal(f.typeSeparator(" "), false);
     f.flushTimers();
     assert.equal(f.getText(), "ща ");
+});
+
+test("Split ChatGPT word schedules RU input after real Ctrl+Insert key release", () => {
+    const f = fixture(["ghb", "dtn"]);
+    assert.equal(f.key("Insert", {ctrlKey:true}), true);
+    assert.equal(f.getText(), "привет");
+    f.release("Insert", {ctrlKey:true});
+    assert.equal(f.sentLayoutMessages.length, 0);
+    f.release("Control");
+    assert.equal(f.sentLayoutMessages.length, 1);
+    assert.equal(f.sentLayoutMessages[0].language, "ru");
+});
+test("Cross-node selection schedules EN input after manual correction", () => {
+    const f = fixture(["руд", "дщ"], "multi-selection");
+    assert.equal(f.key("Insert", {ctrlKey:true}), true);
+    assert.equal(f.getText(), "hello");
+    f.release("Control");
+    f.release("Insert");
+    assert.equal(f.sentLayoutMessages.length, 1);
+    assert.equal(f.sentLayoutMessages[0].language, "en");
 });
