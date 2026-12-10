@@ -12,6 +12,7 @@
     let settings = { ...defaults };
     let lastChange = null;
     let applyingCorrection = false;
+    let pendingManualLayout = null;
 
     function refresh() {
         chrome.storage.local.get(defaults, result => {
@@ -33,8 +34,7 @@
 
     // Only the desired input language is passed to the local native bridge.
     // No typed words, form values, URL or clipboard contents are transmitted.
-    function syncInputLayout(original, corrected) {
-        if (typeof chrome.runtime?.sendMessage !== "function") return;
+    function targetInputLayout(original, corrected) {
         function scriptOf(text) {
             const en = (String(text).match(/[a-z]/gi) || []).length;
             const ru = (String(text).match(/[а-яё]/gi) || []).length;
@@ -42,11 +42,19 @@
         }
         const before = scriptOf(original);
         const after = scriptOf(corrected);
-        if (!before || !after || before === after ||
+        return before && after && before !== after ? after : null;
+    }
+
+    function syncInputLayout(original, corrected) {
+        requestInputLayout(targetInputLayout(original, corrected));
+    }
+
+    function requestInputLayout(language) {
+        if (!language || typeof chrome.runtime?.sendMessage !== "function" ||
             (typeof document.hasFocus === "function" && !document.hasFocus())) return;
         try {
             chrome.runtime.sendMessage({
-                action: "np-punto-switch-layout", language: after,
+                action: "np-punto-switch-layout", language,
             }, () => { void chrome.runtime?.lastError; });
         } catch (_error) {
             // An uninstalled or stopped native host must never break typing.
@@ -384,7 +392,7 @@
             setPlainText(field, start, end, converted);
             saveUndo(field, start, source, converted);
             learn(source, converted);
-            return true;
+            return { language: targetInputLayout(source, converted) };
         }
         const selection = document.getSelection();
         if (!selection || selection.rangeCount !== 1) return false;
@@ -397,7 +405,7 @@
         if (source === converted) return false;
         if (!replaceEditableRange(field, range.cloneRange(), converted)) return false;
         learn(source, converted);
-        return true;
+        return { language: targetInputLayout(source, converted) };
     }
 
     function manuallyConvertBeforeCaret(field) {
@@ -408,18 +416,20 @@
             if (!found) return false;
             setPlainText(field, found.start, found.end, found.replacement);
             saveUndo(field, found.start, found.before, found.replacement);
-            return true;
+            return { language: targetInputLayout(found.before, found.replacement) };
         }
         const multi = richRangeBeforeCaret(field);
         if (multi) {
-            return replaceEditableRange(field, multi.range,
-                multi.found.replacement, multi.found.before);
+            if (!replaceEditableRange(field, multi.range,
+                multi.found.replacement, multi.found.before)) return false;
+            return { language: targetInputLayout(multi.found.before, multi.found.replacement) };
         }
         const info = singleNodeSelection(field);
         if (!info || !info.range.collapsed) return false;
         const found = core.findRunBeforeCaret(info.node.data, info.range.startOffset);
-        return !!found && replaceInEditable(field, info,
-            found.start, found.end, found.replacement);
+        if (!found || !replaceInEditable(field, info,
+            found.start, found.end, found.replacement)) return false;
+        return { language: targetInputLayout(found.before, found.replacement) };
     }
 
     function learn(source, converted) {
@@ -454,8 +464,32 @@
         return true;
     }
 
+    // Ctrl/Alt/Shift may still be physically held when the text changes.
+    // Wait for the shortcut key and all modifiers to be released, once,
+    // while the same editor remains focused. Never send the text itself.
+    document.addEventListener("keyup", event => {
+        const pending = pendingManualLayout;
+        if (!pending || event.isTrusted === false) return;
+        if (Date.now() - pending.when > 10000 || editingTarget(event) !== pending.field ||
+            (typeof document.hasFocus === "function" && !document.hasFocus())) {
+            pendingManualLayout = null;
+            return;
+        }
+        if (event.key === pending.key || event.code === pending.key) pending.keyReleased = true;
+        if (!pending.keyReleased || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+        pendingManualLayout = null;
+        requestInputLayout(pending.language);
+    }, true);
+
+    document.addEventListener("focusout", () => { pendingManualLayout = null; }, true);
+    globalThis.addEventListener?.("blur", () => { pendingManualLayout = null; });
+
     document.addEventListener("keydown", event => {
-        if (event.defaultPrevented || event.isComposing) return;
+        if (event.isTrusted === false) return;
+        if (pendingManualLayout && !["Control", "Alt", "Shift", "Meta"].includes(event.key)) {
+            pendingManualLayout = null;
+        }
+        if (event.defaultPrevented || event.isComposing || event.metaKey) return;
         const field = editingTarget(event);
         if (!field) return;
         const manual = event.ctrlKey && event.altKey && event.shiftKey && event.key === "F8";
@@ -467,6 +501,12 @@
         const success = revert ? undo(field) :
             (manuallyConvert(field) || manuallyConvertBeforeCaret(field));
         if (success) {
+            if (!revert && success.language) {
+                pendingManualLayout = {
+                    field, language: success.language,
+                    key: ctrlInsert ? "Insert" : "F8", keyReleased: false, when: Date.now(),
+                };
+            }
             event.preventDefault();
             event.stopPropagation();
         }
