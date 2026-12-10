@@ -11,6 +11,7 @@ const script = fs.readFileSync(path.join(__dirname, "../Other_dev/NP_Punto_Brows
 function harness(initial, rich = false, overrides = {}) {
     const callbacks = new Map();
     const pendingTimers = [];
+    let focused = true;
     class HTMLElement {
         constructor() { this.isContentEditable = false; }
         closest(selector) {
@@ -70,6 +71,7 @@ function harness(initial, rich = false, overrides = {}) {
             callbacks.get(name).push(cb);
         },
         getSelection:()=>selection,
+        hasFocus:()=>focused,
         execCommand(command,ignored,text) {
             assert.equal(command,"insertText");
             const current = selection.getRangeAt(0);
@@ -115,19 +117,25 @@ function harness(initial, rich = false, overrides = {}) {
         for(const listener of callbacks.get("beforeinput") || []) listener(event);
         return prevented;
     }
-    function fireKey(key, modifiers = {}) {
+    function fireKey(key, modifiers = {}, type = "keydown") {
         let prevented = false;
         const event = {
-            target:field, key, isTrusted:true, isComposing:false,defaultPrevented:false,
+            target:field, key, code:key, isTrusted:modifiers.isTrusted !== false, isComposing:false,defaultPrevented:false,
             altKey:modifiers.altKey || false,
             shiftKey:modifiers.shiftKey || false,
             ctrlKey:modifiers.ctrlKey || false,
+            metaKey:modifiers.metaKey || false,
             composedPath:()=>[field],
             preventDefault(){prevented=true;},
             stopPropagation(){},
         };
-        for(const listener of callbacks.get("keydown") || []) listener(event);
+        for(const listener of callbacks.get(type) || []) listener(event);
         return prevented;
+    }
+    function release(key, modifiers = {}) { return fireKey(key, modifiers, "keyup"); }
+    function blur() {
+        focused = false;
+        for (const listener of callbacks.get("focusout") || []) listener({target:field});
     }
     function fireNative(separator, domSeparator = separator) {
         const wasPrevented = fire(separator);
@@ -151,7 +159,7 @@ function harness(initial, rich = false, overrides = {}) {
     function flushTimers() {
         while (pendingTimers.length) pendingTimers.shift()();
     }
-    return {field,node,selection,fire,fireKey,fireNative,flushTimers,sentLayoutMessages};
+    return {field,node,selection,fire,fireKey,release,blur,fireNative,flushTimers,sentLayoutMessages};
 }
 
 test("Plain ChatGPT-like input corrects whole phrase on final punctuation",()=>{
@@ -396,7 +404,7 @@ test("Auto-corrected rich browser editor also requests Russian layout",()=>{
     assert.equal(h.sentLayoutMessages[0].language,"ru");
 });
 
-test("Normal English typing, manual conversion, and same-script rules never toggle language",()=>{
+test("Normal English typing, held manual shortcut, and same-script rules never toggle language",()=>{
     const h=harness("hello");
     assert.equal(h.fire(" "),false);
     assert.equal(h.sentLayoutMessages.length,0);
@@ -433,3 +441,71 @@ test("Browser correction can also request English layout",()=>{
     assert.equal(h.sentLayoutMessages[0].language,"en");
 });
 
+
+test("Ctrl+Insert EN to RU waits for Insert and Control release, then sends one language-only message",()=>{
+    const h=harness("ghbdtn");
+    assert.equal(h.fireKey("Insert",{ctrlKey:true}),true);
+    assert.equal(h.field.value,"привет");
+    assert.equal(h.sentLayoutMessages.length,0);
+    h.release("Insert",{ctrlKey:true});
+    assert.equal(h.sentLayoutMessages.length,0);
+    h.release("Control");
+    assert.equal(JSON.stringify(h.sentLayoutMessages),JSON.stringify([{action:"np-punto-switch-layout",language:"ru"}]));
+    h.release("Control");
+    assert.equal(h.sentLayoutMessages.length,1);
+});
+
+test("Ctrl+Insert RU to EN works in rich editor with opposite release order",()=>{
+    const h=harness("руддщ",true);
+    assert.equal(h.fireKey("Insert",{ctrlKey:true}),true);
+    assert.equal(h.node.data,"hello");
+    h.release("Control");
+    assert.equal(h.sentLayoutMessages.length,0);
+    h.release("Insert");
+    assert.equal(h.sentLayoutMessages.length,1);
+    assert.equal(h.sentLayoutMessages[0].language,"en");
+});
+
+test("Manual conversion of selected text requests its corrected language",()=>{
+    const h=harness("привет ghbdtn");
+    h.field.selectionStart=7;h.field.selectionEnd=13;
+    assert.equal(h.fireKey("Insert",{ctrlKey:true}),true);
+    h.release("Insert",{ctrlKey:true});h.release("Control");
+    assert.equal(h.field.value,"привет привет");
+    assert.equal(h.sentLayoutMessages[0].language,"ru");
+});
+
+test("F8 desktop bridge waits for all modifiers before requesting target layout",()=>{
+    const h=harness("ghbdtn",true);
+    assert.equal(h.fireKey("F8",{ctrlKey:true,altKey:true,shiftKey:true}),true);
+    h.release("F8",{ctrlKey:true,altKey:true,shiftKey:true});
+    h.release("Shift",{ctrlKey:true,altKey:true});
+    h.release("Control",{altKey:true});
+    assert.equal(h.sentLayoutMessages.length,0);
+    h.release("Alt");
+    assert.equal(h.sentLayoutMessages.length,1);
+    assert.equal(h.sentLayoutMessages[0].language,"ru");
+});
+
+test("Manual layout request is cancelled when editor loses focus",()=>{
+    const h=harness("ghbdtn");
+    h.fireKey("Insert",{ctrlKey:true});h.release("Insert",{ctrlKey:true});
+    h.blur();h.release("Control");
+    assert.equal(h.sentLayoutMessages.length,0);
+});
+
+test("Manual layout request is cancelled on another typing key",()=>{
+    const h=harness("ghbdtn");
+    h.fireKey("Insert",{ctrlKey:true});
+    h.fireKey("a",{ctrlKey:true});
+    h.release("Insert",{ctrlKey:true});h.release("Control");
+    assert.equal(h.sentLayoutMessages.length,0);
+});
+
+test("Synthetic page shortcut cannot request native layout change",()=>{
+    const h=harness("ghbdtn");
+    assert.equal(h.fireKey("Insert",{ctrlKey:true,isTrusted:false}),false);
+    h.release("Insert",{ctrlKey:true});h.release("Control");
+    assert.equal(h.field.value,"ghbdtn");
+    assert.equal(h.sentLayoutMessages.length,0);
+});
