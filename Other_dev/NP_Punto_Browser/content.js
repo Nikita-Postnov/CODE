@@ -487,6 +487,10 @@
             return;
         }
         if (pending.inFlight) return;
+        if (pending.attempts >= 10) {
+            pendingManualLayout = null;
+            return;
+        }
         pending.inFlight = true;
         pending.attempts++;
         requestInputLayout(pending.language, response => {
