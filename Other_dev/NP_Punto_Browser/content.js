@@ -49,15 +49,22 @@
         requestInputLayout(targetInputLayout(original, corrected));
     }
 
-    function requestInputLayout(language) {
+    function requestInputLayout(language, onResult = null) {
         if (!language || typeof chrome.runtime?.sendMessage !== "function" ||
-            (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+            (typeof document.hasFocus === "function" && !document.hasFocus())) {
+            if (onResult) onResult(null);
+            return;
+        }
         try {
             chrome.runtime.sendMessage({
                 action: "np-punto-switch-layout", language,
-            }, () => { void chrome.runtime?.lastError; });
+            }, response => {
+                const failed = !!chrome.runtime?.lastError;
+                if (onResult) onResult(failed ? null : response);
+            });
         } catch (_error) {
             // An uninstalled or stopped native host must never break typing.
+            if (onResult) onResult(null);
         }
     }
 
@@ -464,21 +471,50 @@
         return true;
     }
 
-    // Ctrl/Alt/Shift may still be physically held when the text changes.
-    // Wait for the shortcut key and all modifiers to be released, once,
-    // while the same editor remains focused. Never send the text itself.
+    function manualLayoutStillValid(pending) {
+        if (pendingManualLayout !== pending || Date.now() - pending.when > 2500 ||
+            pending.field.isConnected === false ||
+            (typeof document.hasFocus === "function" && !document.hasFocus())) return false;
+        const root = pending.field.getRootNode?.() || document;
+        const active = root.activeElement;
+        return active === undefined || active === pending.field ||
+            (!!active && !!pending.field.contains?.(active));
+    }
+
+    function attemptManualLayout(pending) {
+        if (!manualLayoutStillValid(pending)) {
+            if (pendingManualLayout === pending) pendingManualLayout = null;
+            return;
+        }
+        if (pending.inFlight) return;
+        if (pending.attempts >= 10) {
+            pendingManualLayout = null;
+            return;
+        }
+        pending.inFlight = true;
+        pending.attempts++;
+        requestInputLayout(pending.language, response => {
+            pending.inFlight = false;
+            if (pendingManualLayout !== pending) return;
+            if (response?.status === "modifiers_held" && pending.attempts < 10 &&
+                manualLayoutStillValid(pending)) {
+                setTimeout(() => attemptManualLayout(pending), 150);
+            } else {
+                pendingManualLayout = null;
+            }
+        });
+    }
+
     document.addEventListener("keyup", event => {
         const pending = pendingManualLayout;
         if (!pending || event.isTrusted === false) return;
-        if (Date.now() - pending.when > 10000 || editingTarget(event) !== pending.field ||
-            (typeof document.hasFocus === "function" && !document.hasFocus())) {
+        if (!manualLayoutStillValid(pending)) {
             pendingManualLayout = null;
             return;
         }
         if (event.key === pending.key || event.code === pending.key) pending.keyReleased = true;
         if (!pending.keyReleased || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
-        pendingManualLayout = null;
-        requestInputLayout(pending.language);
+        attemptManualLayout(pending);
     }, true);
 
     document.addEventListener("focusout", () => { pendingManualLayout = null; }, true);
@@ -505,7 +541,10 @@
                 pendingManualLayout = {
                     field, language: success.language,
                     key: ctrlInsert ? "Insert" : "F8", keyReleased: false, when: Date.now(),
+                    attempts: 0, inFlight: false,
                 };
+                const pending = pendingManualLayout;
+                setTimeout(() => attemptManualLayout(pending), 120);
             }
             event.preventDefault();
             event.stopPropagation();
