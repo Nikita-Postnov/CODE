@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -21,7 +22,8 @@ CODE = SOURCE.read_text(encoding="utf-8")
 def load_pure_config():
     """Run pure settings in isolation: no Windows API or Qt GUI required."""
     tree = ast.parse(CODE, filename=str(SOURCE))
-    selected = {"AppConfig", "_read_config_dict", "_parse_config", "_save_config", "_load_config"}
+    selected = {"AppConfig", "_read_config_dict", "_parse_config", "_save_config", "_load_config",
+                "small_indicator_width", "caps_notification_needed", "read_lock_states"}
     assignments = {"_BOOL_SETTINGS", "_COLOR_SETTINGS", "_INT_RANGES", "_FLOAT_RANGES"}
     nodes = []
     for node in tree.body:
@@ -56,6 +58,51 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(config.indicators_visible)
         self.assertEqual(config.placement_mode, "taskbar")
         self.assertLessEqual(config.update_interval_ms, 100)
+
+    def test_keyboard_status_settings_are_opt_in_and_portable(self):
+        base = self.cfg["AppConfig"]()
+        self.assertFalse(base.show_caps_lock)
+        self.assertFalse(base.show_num_lock)
+        self.assertFalse(base.caps_lock_notification)
+        changed = replace(base, show_caps_lock=True, show_num_lock=True,
+                          caps_lock_notification=True)
+        self.assertTrue(self.cfg["_save_config"](changed))
+        self.assertEqual(self.cfg["_load_config"](), changed)
+        invalid = self.cfg["_parse_config"]({"show_caps_lock": "true", "show_num_lock": 1,
+                                             "caps_lock_notification": None})
+        self.assertEqual(invalid, base)
+
+    def test_width_preserves_original_language_segment(self):
+        base = self.cfg["AppConfig"]()
+        width = self.cfg["small_indicator_width"]
+        for caps, num, count in ((False, False, 1), (True, False, 2),
+                                 (False, True, 2), (True, True, 3)):
+            cfg = replace(base, show_caps_lock=caps, show_num_lock=num)
+            self.assertEqual(width(cfg), base.small_width * count)
+
+    def test_lock_state_uses_toggle_bit_not_pressed_bit(self):
+        api = Mock()
+        self.cfg["user32"] = api
+        self.cfg["VK_CAPITAL"] = 0x14
+        self.cfg["VK_NUMLOCK"] = 0x90
+        api.GetKeyState.side_effect = [-32768, -32767]
+        self.assertEqual(self.cfg["read_lock_states"](), (False, True))
+        self.assertEqual([call.args for call in api.GetKeyState.call_args_list],
+                         [(0x14,), (0x90,)])
+
+    def test_caps_notification_only_on_activation(self):
+        notify = self.cfg["caps_notification_needed"]
+        self.assertTrue(notify((False, False), (True, False), True, True, False))
+        for previous, current, enabled, visible, suppressed in (
+            (None, (True, False), True, True, False),
+            ((True, False), (True, True), True, True, False),
+            ((True, False), (False, False), True, True, False),
+            ((False, False), (False, True), True, True, False),
+            ((False, False), (True, False), False, True, False),
+            ((False, False), (True, False), True, False, False),
+            ((False, False), (True, False), True, True, True),
+        ):
+            self.assertFalse(notify(previous, current, enabled, visible, suppressed))
 
     def test_roundtrip_portable_json(self):
         config = replace(self.cfg["AppConfig"](), popup_duration_ms=1200,
@@ -148,6 +195,35 @@ class IntegrationSourceTests(unittest.TestCase):
                          ["На панели задач", "В правом нижнем углу"])
         self.assertFalse(any("В углах экранов" in action.text()
                              for action in placement.actions()))
+        locks = next(action.menu() for action in settings.actions()
+                     if action.text() == "Индикаторы клавиатуры")
+        self.assertEqual([action.text() for action in locks.actions()],
+                         ["Показывать Caps Lock", "Показывать Num Lock",
+                          "Уведомлять при включении Caps Lock"])
+        self.assertTrue(all(action.isCheckable() for action in locks.actions()))
+        controller.change_settings = Mock()
+        for action, key in zip(locks.actions(), ("show_caps_lock", "show_num_lock", "caps_lock_notification")):
+            enabled = not action.isChecked()
+            action.trigger()
+            controller.change_settings.assert_called_with(**{key: enabled})
+
+        screen = Mock()
+        screen.name.return_value = "test"
+        with patch.object(module, "CONFIG", replace(module.AppConfig(), show_caps_lock=True, show_num_lock=True)):
+            widget = module.SmallIndicator(screen)
+            try:
+                self.assertEqual(widget.width(), module.CONFIG.small_width * 3)
+                self.assertEqual(widget.label.width(), module.CONFIG.small_width)
+                widget.set_lang("RU")
+                widget.set_locks(True, False)
+                self.assertEqual(widget.label.text(), "RU")
+                self.assertIn("#FFFF00", widget._lock_labels["caps"].styleSheet())
+                self.assertIn("#A0A0A0", widget._lock_labels["num"].styleSheet())
+                widget.set_locks(False, True)
+                self.assertIn("#A0A0A0", widget._lock_labels["caps"].styleSheet())
+                self.assertIn("#FFFF00", widget._lock_labels["num"].styleSheet())
+            finally:
+                widget.close()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows import smoke test")
     def test_windows_module_import(self):
