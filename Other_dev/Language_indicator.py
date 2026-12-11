@@ -278,6 +278,9 @@ class AppConfig:
     popup_enabled: bool = True
     popup_on_focus_change: bool = False
     indicators_visible: bool = True
+    show_caps_lock: bool = False
+    show_num_lock: bool = False
+    caps_lock_notification: bool = False
     popup_normal_alpha: int = 255
     popup_fullscreen_alpha: int = 255
 
@@ -324,6 +327,7 @@ CONFIG_FILE = DATA_DIR / "language_indicator_settings.json"
 _BOOL_SETTINGS = frozenset({
     "taskbar_primary_only", "treat_maximized_as_fullscreen",
     "popup_enabled", "popup_on_focus_change", "indicators_visible",
+    "show_caps_lock", "show_num_lock", "caps_lock_notification",
 })
 _COLOR_SETTINGS = frozenset({
     "ru_text_color", "en_text_color", "unknown_text_color",
@@ -549,6 +553,9 @@ user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
 user32.GetKeyboardLayout.restype = wintypes.HKL
 
+user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
@@ -637,6 +644,8 @@ MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_Q = 0x51
 VK_R = 0x52
+VK_CAPITAL = 0x14
+VK_NUMLOCK = 0x90
 MONITOR_DEFAULTTONEAREST = 0x00000002
 LOCALE_SISO639LANGNAME = 0x00000059
 
@@ -782,6 +791,22 @@ def get_active_keyboard_lang(hwnd: int | None = None) -> str:
         return ""
 
     return lang_code_from_langid(int(raw_hkl) & 0xFFFF)
+
+
+def read_lock_states() -> tuple[bool, bool]:
+    return (bool(user32.GetKeyState(VK_CAPITAL) & 1),
+            bool(user32.GetKeyState(VK_NUMLOCK) & 1))
+
+
+def small_indicator_width(config: AppConfig) -> int:
+    return config.small_width * (1 + int(config.show_caps_lock) + int(config.show_num_lock))
+
+
+def caps_notification_needed(previous: tuple[bool, bool] | None,
+                             current: tuple[bool, bool], enabled: bool,
+                             visible: bool, suppress: bool) -> bool:
+    return bool(enabled and visible and not suppress and previous is not None
+                and not previous[0] and current[0])
 
 
 def get_small_text_color(lang: str) -> str:
@@ -1144,7 +1169,7 @@ def calculate_taskbar_indicator_rect(screen) -> QRect:
     tray_rect = screen.physical_to_logical(get_tray_physical_rect_for_screen(screen))
     edge = detect_taskbar_edge(taskbar_rect, screen_rect)
 
-    width = CONFIG.small_width
+    width = small_indicator_width(CONFIG)
     height = CONFIG.small_height
     gap = CONFIG.taskbar_gap_px
 
@@ -1201,7 +1226,20 @@ class SmallIndicator(QWidget):
             "border: 1px solid #303030;"
         )
 
-        self.resize(CONFIG.small_width, CONFIG.small_height)
+        self._lock_labels = {}
+        self._last_locks = None
+        offset = CONFIG.small_width
+        for key, enabled, title in (("caps", CONFIG.show_caps_lock, "CAPS"),
+                                    ("num", CONFIG.show_num_lock, "NUM")):
+            if enabled:
+                label = QLabel(title, self)
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setFont(QFont("Segoe UI", max(8, CONFIG.small_font_size - 2), QFont.Weight.Bold))
+                label.setGeometry(offset, 0, CONFIG.small_width, CONFIG.small_height)
+                self._lock_labels[key] = label
+                offset += CONFIG.small_width
+        self.set_locks(False, False)
+        self.resize(small_indicator_width(CONFIG), CONFIG.small_height)
 
     def _target_qt_screen(self):
         try:
@@ -1264,9 +1302,10 @@ class SmallIndicator(QWidget):
         return True
 
     def show_corner_at(self, rect: QRect, force_topmost: bool = False) -> None:
-        x = rect.right() - CONFIG.small_width - CONFIG.small_right_offset + 1
-        y = rect.bottom() - CONFIG.small_height - CONFIG.small_bottom_offset + 1
-        target_rect = QRect(x, y, CONFIG.small_width, CONFIG.small_height)
+        width = small_indicator_width(CONFIG)
+        x = max(rect.left(), rect.right() - width - CONFIG.small_right_offset + 1)
+        y = max(rect.top(), rect.bottom() - CONFIG.small_height - CONFIG.small_bottom_offset + 1)
+        target_rect = QRect(x, y, width, CONFIG.small_height)
 
         # Сначала показываем и привязываем окно к экрану, потом позиционируем.
         self.ensure_overlay(force_topmost=force_topmost)
@@ -1300,6 +1339,20 @@ class SmallIndicator(QWidget):
             f"color: {get_small_text_color(lang)}; "
             "border: 1px solid #303030;"
         )
+
+    def set_locks(self, caps: bool, num: bool) -> None:
+        states = (caps, num)
+        if states == self._last_locks:
+            return
+        self._last_locks = states
+        for key, active in zip(("caps", "num"), states):
+            label = self._lock_labels.get(key)
+            if label is not None:
+                label.setStyleSheet(
+                    f"background-color: {CONFIG.small_bg_color}; "
+                    f"color: {'#FFFF00' if active else '#A0A0A0'}; "
+                    f"border: 1px solid {'#FFFF00' if active else '#303030'};"
+                )
 
     def set_alpha(self, alpha: int) -> None:
         alpha = max(0, min(alpha, 255))
@@ -1485,6 +1538,8 @@ class LanguageIndicatorApp:
         self.popup = PopupIndicator()
         self.last_lang = ""
         self.current_tray_lang = ""
+        self._last_lock_states = None
+        self._last_tray_tooltip = ""
         self.is_visible = CONFIG.indicators_visible
         self._update_tick = 0
         self._last_foreground_hwnd = 0
@@ -1577,7 +1632,7 @@ class LanguageIndicatorApp:
 
         self.current_tray_lang = icon_text
         self.tray.setIcon(self.create_tray_icon(icon_text))
-        self.tray.setToolTip(f"{CONFIG.tray_title}: {icon_text}")
+
 
     def create_tray_menu(self) -> QMenu:
         menu = QMenu()
@@ -1602,6 +1657,16 @@ class LanguageIndicatorApp:
             lambda enabled: self.change_settings(popup_on_focus_change=enabled)
         )
         settings_menu.addAction(focus_action)
+
+        locks_menu = settings_menu.addMenu("Индикаторы клавиатуры")
+        for title, field in (("Показывать Caps Lock", "show_caps_lock"),
+                             ("Показывать Num Lock", "show_num_lock"),
+                             ("Уведомлять при включении Caps Lock", "caps_lock_notification")):
+            action = QAction(title, locks_menu)
+            action.setCheckable(True)
+            action.setChecked(getattr(CONFIG, field))
+            action.triggered.connect(lambda enabled, key=field: self.change_settings(**{key: enabled}))
+            locks_menu.addAction(action)
 
         primary_action = QAction("Только основной монитор", settings_menu)
         primary_action.setCheckable(True)
@@ -1734,6 +1799,8 @@ class LanguageIndicatorApp:
         self.is_visible = CONFIG.indicators_visible
         self.update_timer.setInterval(CONFIG.update_interval_ms)
         self.current_tray_lang = ""
+        self._last_tray_tooltip = ""
+        self._last_lock_states = None
         self._tray_icon_cache.clear()
         self._last_geometry_refresh_time = 0.0
         self._cached_fullscreen_screen = None
@@ -1938,6 +2005,18 @@ class LanguageIndicatorApp:
                          self.last_lang, lang, hwnd, focus_changed)
 
         self.update_tray_icon(lang)
+        locks = read_lock_states()
+        tooltip = (f"{CONFIG.tray_title}: {normalize_lang_for_display(lang)}\n"
+                   f"Caps Lock: {'Вкл.' if locks[0] else 'Выкл.'}\n"
+                   f"Num Lock: {'Вкл.' if locks[1] else 'Выкл.'}")
+        if tooltip != self._last_tray_tooltip:
+            self.tray.setToolTip(tooltip)
+            self._last_tray_tooltip = tooltip
+        if caps_notification_needed(self._last_lock_states, locks, CONFIG.caps_lock_notification,
+                                    self.is_visible, force_no_popup):
+            self.tray.showMessage(CONFIG.tray_title, "Caps Lock включён",
+                                  QSystemTrayIcon.MessageIcon.Information, 1500)
+        self._last_lock_states = locks
         self._last_foreground_hwnd = hwnd
 
         if not self.is_visible:
@@ -1961,6 +2040,7 @@ class LanguageIndicatorApp:
                 else:
                     widget.show_corner_at(screen.availableGeometry(), force_topmost=True)
             widget.set_lang(lang)
+            widget.set_locks(*locks)
             on_fullscreen = fullscreen_name is not None and screen.name() == fullscreen_name
             widget.set_alpha(CONFIG.fullscreen_alpha if on_fullscreen else CONFIG.normal_alpha)
 
