@@ -11,6 +11,7 @@ const script = fs.readFileSync(path.join(__dirname, "../Other_dev/NP_Punto_Brows
 function harness(initial, rich = false, overrides = {}) {
     const callbacks = new Map();
     const pendingTimers = [];
+    const bridgeResponses = [];
     let focused = true;
     class HTMLElement {
         constructor() { this.isContentEditable = false; }
@@ -86,7 +87,7 @@ function harness(initial, rich = false, overrides = {}) {
             lastError:null,
             sendMessage(message, callback) {
                 sentLayoutMessages.push(message);
-                callback?.({ok:true,status:"switched"});
+                callback?.(bridgeResponses.shift() || {ok:true,status:"switched"});
             },
         },
         storage:{
@@ -159,7 +160,7 @@ function harness(initial, rich = false, overrides = {}) {
     function flushTimers() {
         while (pendingTimers.length) pendingTimers.shift()();
     }
-    return {field,node,selection,fire,fireKey,release,blur,fireNative,flushTimers,sentLayoutMessages};
+    return {field,node,selection,fire,fireKey,release,blur,fireNative,flushTimers,sentLayoutMessages,bridgeResponses};
 }
 
 test("Plain ChatGPT-like input corrects whole phrase on final punctuation",()=>{
@@ -508,4 +509,80 @@ test("Synthetic page shortcut cannot request native layout change",()=>{
     h.release("Insert",{ctrlKey:true});h.release("Control");
     assert.equal(h.field.value,"ghbdtn");
     assert.equal(h.sentLayoutMessages.length,0);
+});
+
+test("Missing keyup events do not lose the manual layout request",()=>{
+    for (const [source, expected, language] of [["ghbdtn", "привет", "ru"], ["руддщ", "hello", "en"]]) {
+        const h=harness(source);
+        assert.equal(h.fireKey("Insert",{ctrlKey:true}),true);
+        assert.equal(h.field.value,expected);
+        assert.equal(h.sentLayoutMessages.length,0);
+        h.flushTimers();
+        assert.equal(h.sentLayoutMessages.length,1);
+        assert.equal(h.sentLayoutMessages[0].language,language);
+        h.release("Control");
+        h.release("Insert");
+        h.flushTimers();
+        assert.equal(h.sentLayoutMessages.length,1);
+    }
+});
+
+test("Missing synthetic bridge releases are recovered in rich editor",()=>{
+    const h=harness("ghbdtn",true);
+    h.fireKey("F8",{ctrlKey:true,altKey:true,shiftKey:true});
+    h.flushTimers();
+    assert.equal(h.node.data,"привет");
+    assert.equal(h.sentLayoutMessages.length,1);
+    assert.equal(h.sentLayoutMessages[0].language,"ru");
+});
+
+test("Native modifiers_held is retried and stops after success",()=>{
+    const h=harness("ghbdtn");
+    h.bridgeResponses.push({ok:false,status:"modifiers_held"},{ok:false,status:"modifiers_held"},{ok:true,status:"switched"});
+    h.fireKey("Insert",{ctrlKey:true});
+    h.release("Insert",{ctrlKey:true});
+    h.release("Control");
+    h.flushTimers();
+    assert.equal(h.sentLayoutMessages.length,3);
+    assert.ok(h.sentLayoutMessages.every(x=>x.language==="ru"));
+});
+
+test("Fallback is bounded while native modifiers remain held",()=>{
+    const h=harness("ghbdtn");
+    h.bridgeResponses.push(...Array(20).fill({ok:false,status:"modifiers_held"}));
+    h.fireKey("Insert",{ctrlKey:true});
+    h.flushTimers();
+    assert.equal(h.sentLayoutMessages.length,10);
+});
+
+test("Fallback never retries a potentially completed or unsupported switch",()=>{
+    for(const status of ["not_confirmed","native_host_unavailable","focus_changed","layouts_unsupported","send_input_failed","already"]) {
+        const h=harness("ghbdtn");
+        h.bridgeResponses.push({ok:status==="already",status});
+        h.fireKey("Insert",{ctrlKey:true});
+        h.flushTimers();
+        assert.equal(h.sentLayoutMessages.length,1,status);
+    }
+});
+
+test("Fallback is cancelled by loss of focus or subsequent typing",()=>{
+    for(const cancel of [h=>h.blur(),h=>h.fireKey("a")]) {
+        const h=harness("ghbdtn");
+        h.fireKey("Insert",{ctrlKey:true});
+        cancel(h);
+        h.flushTimers();
+        assert.equal(h.sentLayoutMessages.length,0);
+    }
+});
+
+test("Pending retry is cancelled on new input",()=>{
+    const h=harness("ghbdtn");
+    h.bridgeResponses.push({ok:false,status:"modifiers_held"});
+    h.fireKey("Insert",{ctrlKey:true});
+    h.release("Insert",{ctrlKey:true});
+    h.release("Control");
+    assert.equal(h.sentLayoutMessages.length,1);
+    h.fireKey("a");
+    h.flushTimers();
+    assert.equal(h.sentLayoutMessages.length,1);
 });
