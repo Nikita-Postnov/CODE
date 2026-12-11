@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,7 +21,7 @@ SPEC.loader.exec_module(shot)
 
 
 class ActionTargetMapTests(unittest.TestCase):
-    def test_all_four_capture_combinations_and_both_ocr_sources(self):
+    def test_all_nine_action_target_combinations(self):
         overlay = object.__new__(shot.SelectionOverlay)
         for kind, target, mode in (
             ("shot", "area", "shot"),
@@ -29,6 +30,9 @@ class ActionTargetMapTests(unittest.TestCase):
             ("record", "window", "record_window"),
             ("ocr", "area", "ocr"),
             ("ocr", "window", "ocr_window"),
+            ("shot", "screen", "screen"),
+            ("record", "screen", "record_screen"),
+            ("ocr", "screen", "ocr_screen"),
         ):
             with self.subTest(kind=kind, target=target):
                 self.assertEqual(overlay.mode_for_choice(kind, target), mode)
@@ -77,7 +81,7 @@ class CaptureChoicesGuiTests(unittest.TestCase):
             keys = [key for key, _ in buttons]
             self.assertEqual(keys, [
                 "kind:shot", "kind:record", "kind:ocr",
-                "target:area", "target:window", "ratio",
+                "target:area", "target:window", "target:screen",
             ])
             self.assertTrue(bar.width() > 0)
             self.assertEqual(overlay.capture_kind(), "shot")
@@ -87,9 +91,10 @@ class CaptureChoicesGuiTests(unittest.TestCase):
             positions = {key: rect for key, rect in buttons}
             self.assertLess(positions["target:area"].right(),
                             positions["target:window"].left())
-            self.assertLess(positions["target:window"].right(), positions["ratio"].left())
-            self.assertTrue(overlay.capture_button_enabled("ratio"))
-            self.assertIn("Свободно", overlay.bar_label("ratio"))
+            self.assertLess(positions["target:window"].right(), positions["target:screen"].left())
+            self.assertTrue(overlay.capture_button_enabled("target:screen"))
+            self.assertIn("Экран", overlay.bar_label("target:screen"))
+            self.assertEqual(pane._bar_hit(positions["target:screen"].center()), "target:screen")
             self.assertEqual(
                 pane._bar_hit(positions["target:area"].center()), "target:area")
             self.assertEqual(
@@ -157,6 +162,14 @@ class CaptureChoicesGuiTests(unittest.TestCase):
                 overlay.toggle_mode()
                 self.assertEqual(overlay.mode, "window")
                 overlay.toggle_target()
+                self.assertEqual(overlay.mode, "screen")
+                overlay.toggle_mode()
+                self.assertEqual(overlay.mode, "record_screen")
+                overlay.toggle_mode()
+                self.assertEqual(overlay.mode, "ocr_screen")
+                overlay.toggle_mode()
+                self.assertEqual(overlay.mode, "screen")
+                overlay.toggle_target()
                 self.assertEqual(overlay.mode, "shot")
         finally:
             overlay.dispose()
@@ -192,6 +205,9 @@ class CaptureChoicesGuiTests(unittest.TestCase):
             ("record_window", "record_window"),
             ("ocr", "ocr"),
             ("ocr_window", "ocr"),
+            ("screen", "image"),
+            ("record_screen", "record_area"),
+            ("ocr_screen", "ocr"),
         ]
         for mode, expected in scenarios:
             with self.subTest(mode=mode), \
@@ -200,6 +216,7 @@ class CaptureChoicesGuiTests(unittest.TestCase):
                  patch.object(shot.SelectionOverlay, "dispose"), \
                  patch.object(shot, "_run_selection", return_value=area), \
                  patch.object(shot, "preferred_capture_mode", side_effect=lambda mode: mode), \
+                 patch.object(shot, "remember_capture_selection"), \
                  patch.object(shot, "ffmpeg_path", return_value="ffmpeg.exe"), \
                  patch.object(shot, "compose_region_from_shots", return_value=img), \
                  patch.object(shot, "_begin_recording") as record, \
@@ -222,6 +239,68 @@ class CaptureChoicesGuiTests(unittest.TestCase):
                     self.assertIsNone(result)
                     record.assert_not_called()
                     ocr.assert_called_once_with(img, None)
+
+
+    def test_screen_hover_and_click_select_only_monitor_under_cursor(self):
+        overlay = self.make_overlay()
+        left = QRect(-1920, -180, 1920, 1080)
+        right = QRect(0, 0, 1280, 720)
+        def screen_at(point):
+            for rect in (left, right):
+                if rect.contains(point):
+                    return SimpleNamespace(geometry=lambda rect=rect: QRect(rect))
+            return None
+        try:
+            with patch.object(shot.QGuiApplication, "screenAt", side_effect=screen_at), \
+                 patch.object(shot, "remember_capture_selection"), \
+                 patch.object(overlay, "hide") as hide:
+                overlay.choose_bar_button("target:screen")
+                self.assertEqual(overlay.mode, "screen")
+                overlay._on_screen_hover(QPoint(-1000, 100))
+                self.assertEqual(overlay._hover_screen_g, left)
+                overlay._on_screen_hover(QPoint(500, 300))
+                self.assertEqual(overlay._hover_screen_g, right)
+                overlay._on_screen_hover(QPoint(5000, 5000))
+                self.assertIsNone(overlay._hover_screen_g)
+                overlay.selection_made = Mock()
+                overlay._on_pick_screen(QPoint(5000, 5000))
+                overlay.selection_made.assert_not_called()
+                hide.assert_not_called()
+                overlay._on_pick_screen(QPoint(-1000, 100))
+                overlay.selection_made.assert_called_once_with(left)
+                hide.assert_called_once()
+                self.assertIsNone(overlay._origin_g)
+                self.assertIsNone(overlay._hover_screen_g)
+        finally:
+            overlay.dispose()
+
+    def test_screen_selection_ignores_aspect_ratio_and_preserves_area_ratio(self):
+        overlay = self.make_overlay()
+        try:
+            with patch.object(shot, "remember_capture_selection"):
+                overlay.cycle_aspect_ratio()
+                self.assertAlmostEqual(overlay.aspect_ratio, 16 / 9)
+                overlay.choose_bar_button("target:screen")
+                self.assertFalse(overlay.capture_button_enabled("ratio"))
+                overlay.cycle_aspect_ratio()
+                self.assertAlmostEqual(overlay.aspect_ratio, 16 / 9)
+                self.assertIn("монитор", overlay.bar_hint())
+                overlay.choose_bar_button("target:area")
+                self.assertIn("16:9", overlay.bar_hint())
+        finally:
+            overlay.dispose()
+
+    def test_target_shortcut_skips_unsupported_window_on_linux(self):
+        overlay = self.make_overlay()
+        try:
+            with patch.object(shot.sys, "platform", "linux"), \
+                 patch.object(shot, "remember_capture_selection"):
+                overlay.toggle_target()
+                self.assertEqual(overlay.mode, "screen")
+                overlay.toggle_target()
+                self.assertEqual(overlay.mode, "shot")
+        finally:
+            overlay.dispose()
 
 
 if __name__ == "__main__":
