@@ -88,7 +88,8 @@ class WindowSelectionTests(unittest.TestCase):
             self.assertTrue(overlay.mode_enabled(shot.SelectionOverlay.MODE_RECORD))
             self.assertTrue(overlay.mode_enabled(shot.SelectionOverlay.MODE_OCR))
         self.assertEqual(shot.SelectionOverlay._MODES,
-                         ("shot", "window", "record", "record_window", "ocr", "ocr_window"))
+                         ("shot", "window", "record", "record_window", "ocr", "ocr_window",
+                          "screen", "record_screen", "ocr_screen"))
 
 
 class WindowModeGuiTests(unittest.TestCase):

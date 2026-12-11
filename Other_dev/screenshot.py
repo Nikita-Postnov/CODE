@@ -278,7 +278,7 @@ def load_capture_preferences() -> dict:
     result = {name: data.get(name, name == "edit_after_capture") is True
               for name in ("quick_actions", "history_enabled", "edit_after_capture")}
     target = data.get("capture_target", "area")
-    result["capture_target"] = target if target in ("area", "window") else "area"
+    result["capture_target"] = target if target in ("area", "window", "screen") else "area"
     kind = data.get("capture_kind", "shot")
     result["capture_kind"] = kind if kind in ("shot", "record", "ocr") else "shot"
     return result
@@ -288,7 +288,7 @@ def save_capture_preferences(preferences: dict) -> bool:
     payload = {name: preferences.get(name, name == "edit_after_capture") is True
                for name in ("quick_actions", "history_enabled", "edit_after_capture")}
     target = preferences.get("capture_target", "area")
-    payload["capture_target"] = target if target in ("area", "window") else "area"
+    payload["capture_target"] = target if target in ("area", "window", "screen") else "area"
     kind = preferences.get("capture_kind", "shot")
     payload["capture_kind"] = kind if kind in ("shot", "record", "ocr") else "shot"
     path = SCREENSHOT_HISTORY_SETTINGS
@@ -317,7 +317,7 @@ def save_capture_preferences(preferences: dict) -> bool:
 
 def remember_capture_selection(kind: str, target: str) -> bool:
     """Сохраняет действие и объект захвата после выбора на панели."""
-    if kind not in ("shot", "record", "ocr") or target not in ("area", "window"):
+    if kind not in ("shot", "record", "ocr") or target not in ("area", "window", "screen"):
         return False
     preferences = load_capture_preferences()
     if preferences["capture_kind"] == kind and preferences["capture_target"] == target:
@@ -1043,7 +1043,7 @@ class SelectionOverlay:
     frozen=False: живой рабочий стол под слоем.
 
     switchable=True: сверху две группы переключателей — действие
-    («Скриншот», «Запись экрана», «Текст») и объект («Область», «Окно»).
+    («Скриншот», «Запись экрана», «Текст») и объект («Область», «Окно», «Экран»).
     Tab переключает действие, Shift+Tab — объект. Режимы совместимы
     с прежними вызовами через атрибут mode ("shot", "window", "record" и др.).
 
@@ -1062,14 +1062,17 @@ class SelectionOverlay:
     MODE_OCR = "ocr"
     MODE_OCR_WINDOW = "ocr_window"
     MODE_WINDOW = "window"
+    MODE_SCREEN = "screen"
+    MODE_RECORD_SCREEN = "record_screen"
+    MODE_OCR_SCREEN = "ocr_screen"
     _MODES = (MODE_SHOT, MODE_WINDOW, MODE_RECORD, MODE_RECORD_WINDOW,
-              MODE_OCR, MODE_OCR_WINDOW)
+              MODE_OCR, MODE_OCR_WINDOW, MODE_SCREEN, MODE_RECORD_SCREEN, MODE_OCR_SCREEN)
     _ACTIONS = (MODE_SHOT, MODE_RECORD, MODE_OCR)
-    _TARGETS = ("area", "window")
+    _TARGETS = ("area", "window", "screen")
     _ASPECT_RATIOS = (None, 16 / 9, 4 / 3, 1.0)
     _ASPECT_LABELS = ("Свободно", "16:9", "4:3", "1:1")
     _BAR_BUTTONS = (
-        "kind:shot", "kind:record", "kind:ocr", "target:area", "target:window", "ratio",
+        "kind:shot", "kind:record", "kind:ocr", "target:area", "target:window", "target:screen",
     )
     _BAR_LABELS = {
         "kind:shot": "📷  Скриншот",
@@ -1077,7 +1080,7 @@ class SelectionOverlay:
         "kind:ocr": "🔤  Текст",
         "target:area": "▧  Область",
         "target:window": "▣  Окно",
-        "ratio": "⤢  Пропорции",
+        "target:screen": "▣  Экран",
     }
 
     class _Pane(QWidget):
@@ -1165,7 +1168,6 @@ class SelectionOverlay:
                 selected = (
                     (key == f"kind:{current_kind}")
                     or (key == f"target:{current_target}")
-                    or (key == "ratio" and self.mgr.aspect_ratio is not None)
                 )
                 enabled = self.mgr.capture_button_enabled(key)
                 bg = QColor(26, 115, 232) if selected else QColor(60, 64, 67)
@@ -1228,6 +1230,9 @@ class SelectionOverlay:
                 if self.mgr.capture_target() == "window":
                     self.mgr._on_pick_window(g)
                     return
+                if self.mgr.capture_target() == "screen":
+                    self.mgr._on_pick_screen(g)
+                    return
                 self.mgr._on_press(g)
                 for p in self.mgr._panes:
                     p.update()
@@ -1243,6 +1248,8 @@ class SelectionOverlay:
             else:
                 if self.mgr.capture_target() == "window":
                     self.mgr._on_window_hover(e.globalPosition().toPoint())
+                elif self.mgr.capture_target() == "screen":
+                    self.mgr._on_screen_hover(e.globalPosition().toPoint())
                 if self.has_bar:
                     over_bar = self._bar_hit(e.position().toPoint()) is not None
                     self.setCursor(Qt.ArrowCursor if over_bar else Qt.CrossCursor)
@@ -1297,6 +1304,8 @@ class SelectionOverlay:
             inter = QRect()
             if self.mgr.capture_target() == "window":
                 r_global = self.mgr._hover_window_g
+            elif self.mgr.capture_target() == "screen":
+                r_global = self.mgr._hover_screen_g
             elif self.mgr._origin_g is not None and self.mgr._current_g is not None:
                 r_global = QRect(self.mgr._origin_g, self.mgr._current_g).normalized()
             if r_global is not None:
@@ -1320,8 +1329,7 @@ class SelectionOverlay:
                 p.setCompositionMode(QPainter.CompositionMode_SourceOver)
 
             if r_global is not None and not inter.isEmpty():
-                record = self.mgr.mode in (SelectionOverlay.MODE_RECORD,
-                                           SelectionOverlay.MODE_RECORD_WINDOW)
+                record = self.mgr.capture_kind() == "record"
                 # направляющие от краёв выделения до краёв экрана
                 p.setPen(QPen(QColor(255, 255, 255, 80), 1, Qt.DashLine))
                 sr = self.rect()
@@ -1344,6 +1352,8 @@ class SelectionOverlay:
                     info = "🔤 Текст · " + info
                 elif self.mgr.capture_target() == "window":
                     info = "▣ Окно · " + info
+                elif self.mgr.capture_target() == "screen":
+                    info = "▣ Экран · " + info
                 metrics = p.fontMetrics()
                 label_h = metrics.height() + 8
                 label_y = r_local.top() - label_h
@@ -1372,6 +1382,7 @@ class SelectionOverlay:
         self._frozen = frozen
         self._windows = list_capturable_windows() if sys.platform == "win32" else []
         self._hover_window_g: Optional[QRect] = None
+        self._hover_screen_g: Optional[QRect] = None
         self.selected_window_hwnd: Optional[int] = None
         self.selected_window_title = ""
         self.switchable = switchable
@@ -1404,27 +1415,32 @@ class SelectionOverlay:
         return {
             ("shot", "area"): cls.MODE_SHOT,
             ("shot", "window"): cls.MODE_WINDOW,
+            ("shot", "screen"): cls.MODE_SCREEN,
             ("record", "area"): cls.MODE_RECORD,
             ("record", "window"): cls.MODE_RECORD_WINDOW,
+            ("record", "screen"): cls.MODE_RECORD_SCREEN,
             ("ocr", "area"): cls.MODE_OCR,
             ("ocr", "window"): cls.MODE_OCR_WINDOW,
+            ("ocr", "screen"): cls.MODE_OCR_SCREEN,
         }.get((kind, target))
 
     def capture_kind(self) -> str:
-        if self.mode in (self.MODE_RECORD, self.MODE_RECORD_WINDOW):
+        if self.mode in (self.MODE_RECORD, self.MODE_RECORD_WINDOW, self.MODE_RECORD_SCREEN):
             return "record"
-        if self.mode in (self.MODE_OCR, self.MODE_OCR_WINDOW):
+        if self.mode in (self.MODE_OCR, self.MODE_OCR_WINDOW, self.MODE_OCR_SCREEN):
             return "ocr"
         return "shot"
 
     def capture_target(self) -> str:
+        if self.mode in (self.MODE_SCREEN, self.MODE_RECORD_SCREEN, self.MODE_OCR_SCREEN):
+            return "screen"
         return ("window" if self.mode in (
             self.MODE_WINDOW, self.MODE_RECORD_WINDOW, self.MODE_OCR_WINDOW,
         ) else "area")
 
     def capture_button_enabled(self, key: str) -> bool:
         if key == "ratio":
-            return True
+            return self.capture_target() == "area"
         group, _, choice = key.partition(":")
         if group == "kind" and choice in self._ACTIONS:
             return self.mode_enabled(self.mode_for_choice(choice, self.capture_target()))
@@ -1439,6 +1455,8 @@ class SelectionOverlay:
         return self._BAR_LABELS.get(key, key)
 
     def cycle_aspect_ratio(self) -> None:
+        if self.capture_target() != "area":
+            return
         current = self._ASPECT_RATIOS.index(self.aspect_ratio)
         self.aspect_ratio = self._ASPECT_RATIOS[(current + 1) % len(self._ASPECT_RATIOS)]
         for pane in self._panes:
@@ -1466,23 +1484,26 @@ class SelectionOverlay:
     def bar_hint(self) -> str:
         if self.capture_target() == "window":
             action = "Наведите на окно и нажмите ЛКМ"
+        elif self.capture_target() == "screen":
+            action = "Выберите монитор и нажмите ЛКМ"
         else:
-            action = "Выделите область мышью"
+            index = self._ASPECT_RATIOS.index(self.aspect_ratio)
+            action = "Выделите область · R: " + self._ASPECT_LABELS[index]
         if not self.record_available:
             warning = self._record_unavailable_reason or "Запись недоступна"
             return f"{action} · {warning} · Esc — отмена"
-        return f"{action} · Tab — действие · Shift+Tab — объект · R — пропорции · Esc — отмена"
+        return f"{action} · Tab — действие · Shift+Tab — объект · Esc — отмена"
 
     def mode_enabled(self, mode: Optional[str]) -> bool:
-        if mode == self.MODE_RECORD:
+        if mode in (self.MODE_RECORD, self.MODE_RECORD_SCREEN):
             return self.record_available
         if mode == self.MODE_RECORD_WINDOW:
             return self.record_available and sys.platform.startswith("win")
-        if mode in (self.MODE_OCR, self.MODE_OCR_WINDOW):
+        if mode in (self.MODE_OCR, self.MODE_OCR_WINDOW, self.MODE_OCR_SCREEN):
             return sys.platform.startswith("win")
         if mode == self.MODE_WINDOW:
             return sys.platform.startswith("win")
-        return mode == self.MODE_SHOT
+        return mode in (self.MODE_SHOT, self.MODE_SCREEN)
 
     def set_mode(self, mode: str) -> None:
         if not self.mode_enabled(mode):
@@ -1496,6 +1517,10 @@ class SelectionOverlay:
             self._hover_window_g = (
                 window_at_point(QCursor.pos(), self._windows)
                 if self.capture_target() == "window" else None
+            )
+            self._hover_screen_g = (
+                self._screen_rect_at(QCursor.pos())
+                if self.capture_target() == "screen" else None
             )
             for p in self._panes:
                 p.update()
@@ -1515,8 +1540,12 @@ class SelectionOverlay:
     def toggle_target(self) -> None:
         """Shift+Tab: меняем объект, оставляя действие неизменным."""
         if self.switchable and self._origin_g is None:
-            target = "area" if self.capture_target() == "window" else "window"
-            self.set_capture_target(target)
+            index = self._TARGETS.index(self.capture_target())
+            for step in range(1, len(self._TARGETS) + 1):
+                target = self._TARGETS[(index + step) % len(self._TARGETS)]
+                if self.mode_enabled(self.mode_for_choice(self.capture_kind(), target)):
+                    self.set_capture_target(target)
+                    return
 
     def shots(self) -> List[Tuple[QRect, QPixmap]]:
         """Замороженные кадры экранов: (логическая геометрия экрана, снимок)."""
@@ -1528,6 +1557,8 @@ class SelectionOverlay:
         self.selected_window_title = ""
         if self.capture_target() == "window":
             self._hover_window_g = window_at_point(QCursor.pos(), self._windows)
+        self._hover_screen_g = (self._screen_rect_at(QCursor.pos())
+                                if self.capture_target() == "screen" else None)
         SelectionOverlay.active = self
         bar_pane = None
         for p in self._panes:
@@ -1556,6 +1587,30 @@ class SelectionOverlay:
             p.hide()
             p.deleteLater()
         self._panes = []
+
+    @staticmethod
+    def _screen_rect_at(global_pos: QPoint) -> Optional[QRect]:
+        screen = QGuiApplication.screenAt(global_pos)
+        if screen is None:
+            return None
+        rect = QRect(screen.geometry())
+        return rect if rect.isValid() else None
+
+    def _on_screen_hover(self, global_pos: QPoint) -> None:
+        candidate = self._screen_rect_at(global_pos)
+        if candidate != self._hover_screen_g:
+            self._hover_screen_g = candidate
+            for pane in self._panes:
+                pane.update()
+
+    def _on_pick_screen(self, global_pos: QPoint) -> None:
+        rect = self._screen_rect_at(global_pos)
+        if rect is None:
+            return
+        self._origin_g = self._current_g = None
+        self._hover_screen_g = None
+        self.hide()
+        self.selection_made(rect)
 
     def _on_window_hover(self, global_pos: QPoint) -> None:
         candidate = window_at_point(global_pos, self._windows)
@@ -5022,7 +5077,7 @@ def run_capture_flow(initial_mode: str = SelectionOverlay.MODE_SHOT, launcher=No
 
     if rect is None:
         return None
-    if mode == SelectionOverlay.MODE_RECORD:
+    if mode in (SelectionOverlay.MODE_RECORD, SelectionOverlay.MODE_RECORD_SCREEN):
         if rect.width() >= 4 and rect.height() >= 4:
             _begin_recording(rect, launcher)
         return None
@@ -5031,7 +5086,7 @@ def run_capture_flow(initial_mode: str = SelectionOverlay.MODE_SHOT, launcher=No
             _begin_recording(rect, launcher, window_hwnd=target_hwnd,
                              window_title=target_title)
         return None
-    if mode in (SelectionOverlay.MODE_OCR, SelectionOverlay.MODE_OCR_WINDOW):
+    if mode in (SelectionOverlay.MODE_OCR, SelectionOverlay.MODE_OCR_WINDOW, SelectionOverlay.MODE_OCR_SCREEN):
         img = compose_region_from_shots(rect, shots)
         if not img.isNull():
             start_ocr(img, launcher)

@@ -72,6 +72,15 @@ class HistoryStorageTests(unittest.TestCase):
         self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_WINDOW),
                          shot.SelectionOverlay.MODE_WINDOW)
 
+    def test_screen_target_is_persisted_with_all_actions(self):
+        for kind, mode in (("shot", "screen"), ("record", "record_screen"), ("ocr", "ocr_screen")):
+            with self.subTest(kind=kind):
+                self.assertTrue(shot.remember_capture_selection(kind, "screen"))
+                self.assertEqual(shot.load_capture_preferences()["capture_target"], "screen")
+                self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_SHOT), mode)
+                self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_RECORD), "record_screen")
+                self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_OCR), "ocr_screen")
+
     def test_switching_target_preserves_action_and_other_preferences(self):
         self.assertTrue(shot.save_capture_preferences({
             "quick_actions": True, "history_enabled": True,
