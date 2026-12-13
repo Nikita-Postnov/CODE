@@ -225,7 +225,7 @@ def release_single_instance_lock() -> None:
 try:
     from PyQt6.QtCore import QAbstractNativeEventFilter, QRect, QSize, Qt, QTimer
     from PyQt6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
-    from PyQt6.QtWidgets import QApplication, QColorDialog, QLabel, QMenu, QSystemTrayIcon, QWidget
+    from PyQt6.QtWidgets import QApplication, QColorDialog, QLabel, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 except Exception as exc:
     logging.exception("PyQt6 import failed")
     show_message(
@@ -297,14 +297,14 @@ class AppConfig:
     treat_maximized_as_fullscreen: bool = False
 
     # Цвета текста маленькой плашки.
-    ru_text_color: str = "#FFFF00"
-    en_text_color: str = "#00FFFF"
+    ru_text_color: str = "#FFFFFF"
+    en_text_color: str = "#55AAFF"
     unknown_text_color: str = "#FFFFFF"
 
     # Цвета большой плашки.
-    ru_popup_bg: str = "#FFB000"
-    en_popup_bg: str = "#00AEEF"
-    unknown_popup_bg: str = "#404040"
+    ru_popup_bg: str = "#FFFFFF"
+    en_popup_bg: str = "#55AAFF"
+    unknown_popup_bg: str = "#B0B0B0"
     popup_text_color: str = "#000000"
 
     # Фон маленькой плашки.
@@ -352,6 +352,47 @@ _INT_RANGES = {
     "tray_icon_font_size": (8, 64),
 }
 _FLOAT_RANGES = {"tray_icon_padding_ratio": (0.0, 0.4)}
+
+
+def color_contrast(foreground: str, background: str) -> float:
+    """Контраст RGB-цветов по относительной яркости sRGB."""
+    def luminance(color: str) -> float:
+        rgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                  for c in rgb]
+        return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    a, b = sorted((luminance(foreground), luminance(background)))
+    return (b + 0.05) / (a + 0.05)
+
+
+def color_contrast_warnings(config: AppConfig, changed: str | None = None) -> list[str]:
+    """Проверка всех затронутых поверхностей без изменения настроек."""
+    pairs = [
+        ("Маленький RU", "ru_text_color", "small_bg_color"),
+        ("Маленький EN", "en_text_color", "small_bg_color"),
+        ("Маленький: другие языки", "unknown_text_color", "small_bg_color"),
+        ("Значок RU", "ru_text_color", "tray_icon_bg_color"),
+        ("Значок EN", "en_text_color", "tray_icon_bg_color"),
+        ("Значок: другие языки", "unknown_text_color", "tray_icon_bg_color"),
+        ("Большой RU", "popup_text_color", "ru_popup_bg"),
+        ("Большой EN", "popup_text_color", "en_popup_bg"),
+        ("Большой: другие языки", "popup_text_color", "unknown_popup_bg"),
+    ]
+    warnings = []
+    for label, foreground, background in pairs:
+        if changed is not None and changed not in (foreground, background):
+            continue
+        ratio = color_contrast(getattr(config, foreground), getattr(config, background))
+        if ratio < 4.5:
+            warnings.append(f"{label}: {ratio:.2f}:1")
+    if (config.show_caps_lock or config.show_num_lock) and changed in (None, "small_bg_color"):
+        for label, color in (("CAPS / NUM включён", "#FFFF00"),
+                             ("CAPS / NUM выключен", "#A0A0A0")):
+            ratio = color_contrast(color, config.small_bg_color)
+            if ratio < 4.5:
+                warnings.append(f"{label}: {ratio:.2f}:1")
+    return warnings
 
 
 def _read_config_dict(path: Path) -> dict:
@@ -1739,9 +1780,12 @@ class LanguageIndicatorApp:
         for label, field in (
             ("Текст RU", "ru_text_color"),
             ("Текст EN", "en_text_color"),
+            ("Текст других языков", "unknown_text_color"),
             ("Фон маленького индикатора", "small_bg_color"),
             ("Фон большого RU", "ru_popup_bg"),
             ("Фон большого EN", "en_popup_bg"),
+            ("Фон большого уведомления других языков", "unknown_popup_bg"),
+            ("Фон значка в трее", "tray_icon_bg_color"),
             ("Текст большого уведомления", "popup_text_color"),
         ):
             action = QAction(label, color_menu)
@@ -1776,8 +1820,25 @@ class LanguageIndicatorApp:
 
     def choose_color(self, field: str, title: str) -> None:
         selected = QColorDialog.getColor(QColor(getattr(CONFIG, field)), None, title)
-        if selected.isValid():
-            self.change_settings(**{field: selected.name().upper()})
+        if not selected.isValid() or field not in _COLOR_SETTINGS:
+            return
+        color = selected.name().upper()
+        if color == getattr(CONFIG, field).upper():
+            return
+        candidate = replace(CONFIG, **{field: color})
+        warnings = color_contrast_warnings(candidate, field)
+        if warnings:
+            result = QMessageBox.question(
+                None, "Недостаточная контрастность",
+                "Текст может быть плохо виден:\n\n" + "\n".join(warnings)
+                + "\n\nРекомендуемый контраст — не менее 4.5:1."
+                + "\nВсё равно сохранить выбранный цвет?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if result != QMessageBox.StandardButton.Yes:
+                return
+        self.change_settings(**{field: color})
 
     def change_settings(self, **changes) -> None:
         global CONFIG
