@@ -23,7 +23,8 @@ def load_pure_config():
     """Run pure settings in isolation: no Windows API or Qt GUI required."""
     tree = ast.parse(CODE, filename=str(SOURCE))
     selected = {"AppConfig", "_read_config_dict", "_parse_config", "_save_config", "_load_config",
-                "small_indicator_width", "caps_notification_needed", "read_lock_states"}
+                "small_indicator_width", "caps_notification_needed", "read_lock_states",
+                "color_contrast", "color_contrast_warnings"}
     assignments = {"_BOOL_SETTINGS", "_COLOR_SETTINGS", "_INT_RANGES", "_FLOAT_RANGES"}
     nodes = []
     for node in tree.body:
@@ -58,6 +59,57 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(config.indicators_visible)
         self.assertEqual(config.placement_mode, "taskbar")
         self.assertLessEqual(config.update_interval_ms, 100)
+
+    def test_default_palette_is_consistent_and_readable(self):
+        config = self.cfg["AppConfig"]()
+        self.assertEqual(config.ru_text_color, "#FFFFFF")
+        self.assertEqual(config.en_text_color, "#55AAFF")
+        self.assertEqual(config.ru_popup_bg, config.ru_text_color)
+        self.assertEqual(config.en_popup_bg, config.en_text_color)
+        self.assertEqual(config.popup_text_color, "#000000")
+        self.assertEqual(self.cfg["color_contrast_warnings"](config), [])
+        self.assertEqual(self.cfg["color_contrast_warnings"](
+            replace(config, show_caps_lock=True, show_num_lock=True)), [])
+
+    def test_color_contrast_known_values_and_symmetry(self):
+        contrast = self.cfg["color_contrast"]
+        self.assertAlmostEqual(contrast("#FFFFFF", "#FFFFFF"), 1.0)
+        self.assertAlmostEqual(contrast("#000000", "#FFFFFF"), 21.0)
+        self.assertAlmostEqual(contrast("#FFFFFF", "#777777"), 4.478, places=2)
+        self.assertAlmostEqual(contrast("#55AAFF", "#000000"),
+                               contrast("#000000", "#55AAFF"))
+        self.assertLess(contrast("#FFFFFF", "#55AAFF"), 4.5)
+
+    def test_color_warnings_cover_shared_popup_and_tray(self):
+        base = self.cfg["AppConfig"]()
+        warning = self.cfg["color_contrast_warnings"]
+        bad_popup = replace(base, popup_text_color="#FFFFFF")
+        result = warning(bad_popup, "popup_text_color")
+        self.assertEqual(len(result), 3)
+        self.assertIn("Большой RU: 1.00:1", result)
+        self.assertTrue(all(item.startswith("Большой") for item in result))
+        bad_tray = replace(base, tray_icon_bg_color="#FFFFFF")
+        self.assertEqual(len(warning(bad_tray, "tray_icon_bg_color")), 3)
+        self.assertEqual(warning(bad_popup, "ru_text_color"), [])
+
+    def test_color_warnings_cover_optional_locks(self):
+        base = self.cfg["AppConfig"]()
+        warning = self.cfg["color_contrast_warnings"]
+        changed = replace(base, small_bg_color="#FFFFFF", show_num_lock=True)
+        result = warning(changed, "small_bg_color")
+        self.assertTrue(any(x.startswith("CAPS / NUM включён") for x in result))
+        self.assertTrue(any(x.startswith("CAPS / NUM выключен") for x in result))
+        self.assertFalse(any(x.startswith("CAPS / NUM") for x in
+                             warning(replace(changed, show_num_lock=False), "small_bg_color")))
+
+    def test_existing_custom_palette_not_migrated(self):
+        base = self.cfg["AppConfig"]()
+        custom = replace(base, ru_text_color="#FFFF00", en_text_color="#00FFFF",
+                         popup_text_color="#FFFFFF", ru_popup_bg="#FFFFFF",
+                         unknown_popup_bg="#404040", show_num_lock=True)
+        self.assertTrue(self.cfg["_save_config"](custom))
+        self.assertEqual(self.cfg["_load_config"](), custom)
+        self.assertTrue(self.cfg["color_contrast_warnings"](custom))
 
     def test_keyboard_status_settings_are_opt_in_and_portable(self):
         base = self.cfg["AppConfig"]()
@@ -202,6 +254,29 @@ class IntegrationSourceTests(unittest.TestCase):
                           "Уведомлять при включении Caps Lock"])
         self.assertTrue(all(action.isCheckable() for action in locks.actions()))
         controller.change_settings = Mock()
+        colors = next(action.menu() for action in settings.actions()
+                      if action.text() == "Цвета")
+        self.assertIn("Фон большого уведомления других языков",
+                      [action.text() for action in colors.actions()])
+        with patch.object(module, "CONFIG", module.AppConfig()), \
+             patch.object(module.QColorDialog, "getColor", return_value=module.QColor("#FFFFFF")), \
+             patch.object(module.QMessageBox, "question", return_value=module.QMessageBox.StandardButton.No) as prompt:
+            controller.choose_color("popup_text_color", "Текст большого уведомления")
+            prompt.assert_called_once()
+            controller.change_settings.assert_not_called()
+        with patch.object(module, "CONFIG", module.AppConfig()), \
+             patch.object(module.QColorDialog, "getColor", return_value=module.QColor("#FFFFFF")), \
+             patch.object(module.QMessageBox, "question", return_value=module.QMessageBox.StandardButton.Yes):
+            controller.choose_color("popup_text_color", "Текст большого уведомления")
+            controller.change_settings.assert_called_once_with(popup_text_color="#FFFFFF")
+        controller.change_settings.reset_mock()
+        with patch.object(module, "CONFIG", module.AppConfig()), \
+             patch.object(module.QColorDialog, "getColor", return_value=module.QColor("#00FFFF")), \
+             patch.object(module.QMessageBox, "question") as prompt:
+            controller.choose_color("en_text_color", "Текст EN")
+            prompt.assert_not_called()
+            controller.change_settings.assert_called_once_with(en_text_color="#00FFFF")
+        controller.change_settings.reset_mock()
         for action, key in zip(locks.actions(), ("show_caps_lock", "show_num_lock", "caps_lock_notification")):
             enabled = not action.isChecked()
             action.trigger()
