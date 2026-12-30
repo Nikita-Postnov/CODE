@@ -2,7 +2,7 @@
   "schema": 1,
   "app": "NP Notes",
   "source_repository": "Nikita-Postnov/CODE",
-  "source_commit": "d8f2cec40e1626b04d5322eb22597fd0d041ad02",
+  "source_commit": "e4afd245edbc392d42b493a9dbaeb9ad8566e71b",
   "source_directory": "Other_dev",
   "install_scope": [
     "notes_app.py",
@@ -127,7 +127,7 @@
     },
     {
       "path": "noteapp/sync_service.py",
-      "git_blob_sha": "e5e5b829889081669930276f5f1fa12652575f11"
+      "git_blob_sha": "79527607e74ff29e5b4164ac960f15274f736a4c"
     },
     {
       "path": "noteapp/sync_snapshot.py",
