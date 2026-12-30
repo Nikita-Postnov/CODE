@@ -2579,15 +2579,25 @@ def _replace_range_in_edit_safely(
     if not current_text or end > len(current_text) or current_text[start:end] != expected_text:
         return False
 
-    if not _sendmsg_ok(hwnd, EM_SETSEL, start, end):
+    original_selection = _edit_get_sel(hwnd)
+    if original_selection is None or not _sendmsg_ok(hwnd, EM_SETSEL, start, end):
         return False
     selected_now = _try_get_selected_text_from_edit(hwnd, max(len(expected_text), 1))
     if selected_now != expected_text:
-        _sendmsg_ok(hwnd, EM_SETSEL, end, end)
+        if _read_edit_full_text(hwnd) == current_text:
+            _sendmsg_ok(hwnd, EM_SETSEL, *original_selection)
         return False
 
     buf = ctypes.create_unicode_buffer(replacement)
-    _sendmsg_ok(hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
+    replaced = _sendmsg_ok(hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
+    actual = _read_edit_full_text(hwnd)
+    expected = current_text[:start] + replacement + current_text[end:]
+    if not replaced or actual != expected:
+        # Доставка сообщения не подтверждает изменение текста (например, read-only
+        # RichEdit). Не переключаем раскладку и не трогаем чужое изменение.
+        if actual == current_text:
+            _sendmsg_ok(hwnd, EM_SETSEL, *original_selection)
+        return False
     _sendmsg_ok(hwnd, EM_SETSEL, caret_after, caret_after)
     return True
 
@@ -3297,19 +3307,25 @@ def _request_clipboard_capture() -> None:
 # Actions (выполняются в worker'е)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _replace_selection_with_text(text: str, timings: Timings) -> bool:
-    """Заменяет выделение в не-Edit поле. True — вставляли через буфер.
+def _replace_selection_with_text(text: str, timings: Timings) -> Optional[bool]:
+    """Заменяет выделение: True — буфер, False — набор, None — отмена.
 
     По умолчанию — Ctrl+V. Режим «type» (настройка replace_method) набирает
     текст через KEYEVENTF_UNICODE и буфер при замене не трогает, но при наборе
     срабатывают автозамена Word/Outlook и автозакрытие скобок в IDE — а
     раскладочная конвертация как раз даёт [ ] ; ' из х ъ ж э.
     """
+    foreground = _hwnd_value(user32.GetForegroundWindow())
+    focus = _get_focused_control_hwnd()
+    if not foreground:
+        return None
     if _settings.replace_method == "type" and _text_safe_for_typing(text, timings.max_typed_chars):
         _type_text(text)
         time.sleep(timings.between_key_events_seconds)
         return False
     _clipboard_set_text(text, timings)
+    if not _clipboard_capture_target_matches(foreground, focus):
+        return None
     _press_combo_ctrl(VK_V, timings)
     return True
 
@@ -3325,7 +3341,11 @@ def _transform_selection_via_clipboard(
     HTML, RTF) возвращается на место. Перед восстановлением ждём
     paste_settle_seconds, чтобы приложение успело прочитать наш Ctrl+V.
     """
+    foreground = _hwnd_value(user32.GetForegroundWindow())
+    focus = _get_focused_control_hwnd()
     with _clipboard_guard(timings):
+        if not foreground or not _clipboard_capture_target_matches(foreground, focus):
+            return
         old_seq = int(user32.GetClipboardSequenceNumber())
         _press_combo_ctrl(VK_C, timings)
 
@@ -3334,13 +3354,16 @@ def _transform_selection_via_clipboard(
             return
 
         converted = transform(selected)
-        if converted == selected:
+        if converted == selected or not _clipboard_capture_target_matches(foreground, focus):
             return
 
         pasted = _replace_selection_with_text(converted, timings)
-        _select_last_chars(_caret_units(converted), timings)
-        if after is not None:
-            after(converted)
+        if pasted is None:
+            return
+        if _clipboard_capture_target_matches(foreground, focus):
+            _select_last_chars(_caret_units(converted), timings)
+            if after is not None:
+                after(converted)
         if pasted:
             time.sleep(timings.paste_settle_seconds)
 
@@ -3414,12 +3437,12 @@ def _clipboard_capture_target_matches(foreground: int, focus: int) -> bool:
     """Не отправляем стрелки/вставку в другое окно после задержки Chrome."""
     current_foreground = _hwnd_value(user32.GetForegroundWindow())
     if foreground and current_foreground != foreground:
-        logging.info("before-caret clipboard: foreground changed during copy; abort")
+        logging.info("clipboard: foreground changed; abort")
         return False
     if focus:
         current_focus = _get_focused_control_hwnd()
         if current_focus != focus:
-            logging.info("before-caret clipboard: focused control changed during copy; abort")
+            logging.info("clipboard: focused control changed; abort")
             return False
     return True
 
@@ -3661,7 +3684,8 @@ def _transform_run_before_caret_scintilla(
                 return None
             part_start, part_end, replacement = found
             final_text = selected[:part_start] + replacement + selected[part_end:]
-            _replace_selection_with_text(final_text, timings)
+            if _replace_selection_with_text(final_text, timings) is None:
+                return None
             time.sleep(timings.paste_settle_seconds)
             logging.info("Scintilla: Ctrl+Ins replacement sent (length=%d)", len(replacement))
             return replacement
@@ -3717,6 +3741,8 @@ def _transform_run_before_caret_via_clipboard(
 
         start, end, new_fragment = found
         pasted = _replace_selection_with_text(selected[:start] + new_fragment + selected[end:], timings)
+        if pasted is None:
+            return None
         if pasted:
             time.sleep(timings.paste_settle_seconds)
         return new_fragment
@@ -3892,9 +3918,13 @@ def _paste_history_item(item: ClipboardItem, target_hwnd: int) -> None:
     timings = _timings
     # После закрытия окна истории Windows не всегда сразу возвращает фокус —
     # если Ctrl+V уйдёт в этот промежуток, вставка пропадёт или уйдёт не туда.
-    if target_hwnd:
-        _force_foreground_window(target_hwnd)
-        time.sleep(0.05)
+    if not target_hwnd:
+        return
+    _force_foreground_window(target_hwnd)
+    time.sleep(0.05)
+    if _hwnd_value(user32.GetForegroundWindow()) != target_hwnd:
+        logging.warning("History paste skipped: original window not foreground")
+        return
 
     if item.kind == "text":
         _clipboard_set_text(item.text, timings)
@@ -3905,6 +3935,9 @@ def _paste_history_item(item: ClipboardItem, target_hwnd: int) -> None:
     # Выбранный элемент остаётся в буфере (как Win+V): Telegram и другие
     # Qt-приложения дочитывают HBITMAP/DIB заметно позже нажатия Ctrl+V.
     time.sleep(0.05)
+    if _hwnd_value(user32.GetForegroundWindow()) != target_hwnd:
+        logging.warning("History paste skipped: foreground changed; item remains in clipboard")
+        return
     _press_combo_ctrl(VK_V, timings)
     time.sleep(0.2)
 

@@ -160,7 +160,7 @@ function harness(initial, rich = false, overrides = {}) {
     function flushTimers() {
         while (pendingTimers.length) pendingTimers.shift()();
     }
-    return {field,node,selection,fire,fireKey,release,blur,fireNative,flushTimers,sentLayoutMessages,bridgeResponses};
+    return {field,node,selection,fire,fireKey,release,blur,fireNative,flushTimers,sentLayoutMessages,bridgeResponses,doc};
 }
 
 test("Plain ChatGPT-like input corrects whole phrase on final punctuation",()=>{
@@ -243,6 +243,42 @@ test("Browser Ctrl+Ins stays local to current editor and prevents default only o
     // An existing English phrase changes only on an explicit manual request.
     assert.equal(h.fireKey("Insert",{ctrlKey:true}),true);
     assert.equal(h.field.value,"руддщ цщкдв");
+});
+
+test("Deferred rule works in a focused Shadow DOM input",()=>{
+    const h=harness("brb", false, {
+        enabled:false, rulesEnabled:true,
+        rules:[{from:"brb",to:"be right back"}],
+    });
+    h.doc.activeElement = {};
+    h.field.getRootNode = () => ({activeElement:h.field});
+    h.fireNative(" ");
+    h.flushTimers();
+    assert.equal(h.field.value,"be right back ");
+});
+
+test("Deferred rule does not modify a field that became readonly",()=>{
+    const h=harness("brb", false, {
+        enabled:false, rulesEnabled:true,
+        rules:[{from:"brb",to:"be right back"}],
+    });
+    h.doc.activeElement = h.field;
+    h.fireNative(" ");
+    h.field.readOnly = true;
+    h.flushTimers();
+    assert.equal(h.field.value,"brb ");
+});
+
+test("Deferred rule does not modify a field that lost document focus",()=>{
+    const h=harness("brb", false, {
+        enabled:false, rulesEnabled:true,
+        rules:[{from:"brb",to:"be right back"}],
+    });
+    h.doc.activeElement = h.field;
+    h.fireNative(" ");
+    h.blur();
+    h.flushTimers();
+    assert.equal(h.field.value,"brb ");
 });
 
 test("User rule works even with dictionary correction switched off in a plain input",()=>{
