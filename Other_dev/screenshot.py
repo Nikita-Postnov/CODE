@@ -7258,9 +7258,14 @@ def _scroll_stationary_content(before: QImage, after: QImage) -> bool:
 
     if informative_tiles < 6 or central_tiles < 4:
         return False
-    return (stable_tiles / informative_tiles >= .66 and
-            central_stable / central_tiles >= .65 and
-            len(stable_bands) >= 2)
+    # On some fonts an animated card crosses one extra tile boundary.
+    # Require stronger independent central-text evidence for the narrow
+    # 65–66% borderline rather than accepting ambiguous movement.
+    stable_ratio = stable_tiles / informative_tiles
+    central_ratio = central_stable / central_tiles
+    return (central_ratio >= .65 and len(stable_bands) >= 2 and
+            (stable_ratio >= .66 or
+             stable_ratio >= .65 and central_ratio >= .75 and len(stable_bands) >= 3))
 
 
 def _scrollbar_progressed(before: Optional[tuple[int, int]],
@@ -10414,13 +10419,22 @@ def build_export_cmd(src: str, dst: str, t_in: float, t_out: float,
     parts: list[str] = []
     cur = "0:v"
     for i, c in enumerate(censors):
-        cx, cy = int(c["x"]), int(c["y"])
-        cw, ch = max(2, int(c["w"])), max(2, int(c["h"]))
+        # yuv420p crop/overlay aligns to the chroma grid. Round outward so
+        # odd coordinates never leave a selected edge outside the mask.
+        nx, ny = int(c["x"]), int(c["y"])
+        nw, nh = max(2, int(c["w"])), max(2, int(c["h"]))
+        frame_w, frame_h = native_wh
+        cx, cy = max(0, nx // 2 * 2), max(0, ny // 2 * 2)
+        right = min(frame_w, (nx + nw + 1) // 2 * 2)
+        bottom = min(frame_h, (ny + nh + 1) // 2 * 2)
+        cw, ch = right - cx, bottom - cy
+        if cw < 2 or ch < 2:
+            raise ValueError("Замазка выходит за пределы видео")
         side = min(cw, ch)
-        if c.get("mode") == "pixelate":
+        if c.get("mode") == "pixelate" or side < 4:
             block = max(4, side // 8)
             reg = (f"crop={cw}:{ch}:{cx}:{cy},"
-                   f"scale={max(1, cw // block)}:{max(1, ch // block)}:flags=neighbor,"
+                   f"scale={max(1, cw // block)}:{max(1, ch // block)}:flags=area,"
                    f"scale={cw}:{ch}:flags=neighbor")
         else:
             # boxblur требует радиус ≤ половины стороны, а цветность в yuv420p —
@@ -11267,6 +11281,29 @@ def _take_mjpeg_frame(buffer: bytes) -> tuple[bytes | None, bytes]:
     return buffer[:end + 2], buffer[end + 2:]
 
 
+def _media_staging_path(destination: str | Path) -> Path:
+    """Reserve a same-directory temporary file with the real media extension."""
+    target = Path(destination)
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.stem}.",
+                                     suffix=target.suffix, dir=str(target.parent))
+    os.close(fd)
+    return Path(temporary)
+
+
+def _remove_media_temporary(path: Optional[str | Path]) -> None:
+    if path:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            log.warning("Cannot remove temporary media: %s", path)
+
+
+def _commit_media_export(temporary: Path, destination: str | Path) -> None:
+    if not temporary.is_file() or temporary.stat().st_size <= 0:
+        raise OSError("Не создан выходной файл")
+    os.replace(temporary, destination)
+
+
 class VideoEditorWindow(QMainWindow):
     def __init__(self, video_path: str, parent=None):
         super().__init__(parent)
@@ -11283,6 +11320,7 @@ class VideoEditorWindow(QMainWindow):
         self._in_ms = 0
         self._out_ms = self._duration_ms
         self._export_proc: Optional[QProcess] = None
+        self._export_cancelled = False
         self._play_proc: Optional[QProcess] = None
         self._play_buffer = b""
         self._play_origin_ms = 0
@@ -11638,7 +11676,7 @@ class VideoEditorWindow(QMainWindow):
                                     "(добавь патч из инструкции).")
                 return
             ov = view.render_overlay_only()
-            out = str(_rec_tmp_dir() / "overlay.png")
+            out = str(_rec_tmp_dir() / f"overlay_{uuid.uuid4().hex}.png")
             if ov.save(out, "PNG"):
                 self._overlay_png = out
                 self.annot_lbl.setText("аннотации: применены ✓")
@@ -11688,11 +11726,16 @@ class VideoEditorWindow(QMainWindow):
             self._export(dst=path, after=lambda p: self.statusBar().showMessage(
                 f"Сохранено: {p}", 5000))
         else:
+            temporary = None
             try:
-                shutil.copyfile(self.src, path)
+                temporary = _media_staging_path(path)
+                shutil.copyfile(self.src, temporary)
+                _commit_media_export(temporary, path)
                 self.statusBar().showMessage(f"Сохранено: {path}", 5000)
-            except Exception as ex:
+            except OSError as ex:
                 QMessageBox.warning(self, "Ошибка", str(ex))
+            finally:
+                _remove_media_temporary(temporary)
 
     def _save_gif_as(self) -> None:
         folder = QStandardPaths.writableLocation(QStandardPaths.MoviesLocation) or str(Path.home())
@@ -11723,19 +11766,54 @@ class VideoEditorWindow(QMainWindow):
     def _convert_to_gif(self, source: str, destination: str,
                         t_in: float, t_out: float,
                         cleanup_source: Optional[str] = None) -> None:
-        ff = ffmpeg_path()
-        if not ff:
-            if cleanup_source:
-                Path(cleanup_source).unlink(missing_ok=True)
-            QMessageBox.warning(self, "Экспорт GIF", "ffmpeg.exe не найден.")
+        self._run_media_export(
+            destination, lambda temp: build_gif_export_cmd(source, temp, t_in, t_out),
+            "Экспорт GIF", "Создание GIF…", "GIF сохранён", cleanup_source=cleanup_source)
+
+    def _export(self, dst: Optional[str] = None, after: Optional[Callable[[str], None]] = None):
+        if isinstance(dst, bool):   # clicked may supply the checked(bool) argument
+            dst = None
+        if dst is None:
+            dst = str(_rec_tmp_dir() / f"export_{uuid.uuid4().hex}.mp4")
+        censors = self.censor.to_native(self._native_w, self._native_h)
+        t_in = self._in_ms / 1000.0
+        t_out = (self._out_ms if self._out_ms > 0 else self._duration_ms) / 1000.0
+        self._run_media_export(
+            dst, lambda temp: build_export_cmd(self.src, temp, t_in, t_out,
+                                               censors, self._overlay_png,
+                                               (self._native_w, self._native_h)),
+            "Экспорт", "Обработка видео (ffmpeg)…", "Готово",
+            after=after or put_file_on_clipboard)
+
+    def _run_media_export(self, destination: str, build: Callable[[str], list[str]],
+                          title: str, progress: str, success_label: str,
+                          after: Optional[Callable[[str], None]] = None,
+                          cleanup_source: Optional[str] = None) -> None:
+        # Keep a single active process for both MP4 and GIF. A successful
+        # intermediate MP4 may immediately start GIF conversion.
+        if self._export_proc is not None:
+            _remove_media_temporary(cleanup_source)
             return
-        cmd = build_gif_export_cmd(source, destination, t_in, t_out)
-        for button in (getattr(self, "copy_btn", None),
-                       getattr(self, "saveas_btn", None),
-                       getattr(self, "gif_btn", None)):
+        temporary = None
+        try:
+            if not ffmpeg_path():
+                raise OSError("ffmpeg.exe не найден.")
+            temporary = _media_staging_path(destination)
+            cmd = build(str(temporary))
+            if not cmd or not cmd[0]:
+                raise OSError("Не удалось подготовить команду ffmpeg")
+        except (OSError, ValueError, RuntimeError) as error:
+            _remove_media_temporary(temporary)
+            _remove_media_temporary(cleanup_source)
+            QMessageBox.warning(self, title, str(error))
+            return
+
+        buttons = (getattr(self, "copy_btn", None), getattr(self, "saveas_btn", None),
+                   getattr(self, "gif_btn", None))
+        for button in buttons:
             if button is not None:
                 button.setEnabled(False)
-        self.statusBar().showMessage("Создание GIF…")
+        self.statusBar().showMessage(progress)
         proc = QProcess(self)
         if sys.platform.startswith("win"):
             try:
@@ -11745,111 +11823,49 @@ class VideoEditorWindow(QMainWindow):
                 pass
         proc.setProgram(cmd[0])
         proc.setArguments(cmd[1:])
+        self._export_proc = proc
+        self._export_cancelled = False
+
+        def settle(ok: bool, error: str = ""):
+            if self._export_proc is not proc:
+                return
+            cancelled = self._export_cancelled
+            if ok and not cancelled:
+                try:
+                    _commit_media_export(temporary, destination)
+                except OSError as exc:
+                    ok = False
+                    error = str(exc)
+            _remove_media_temporary(temporary)
+            _remove_media_temporary(cleanup_source)
+            self._export_proc = None
+            proc.deleteLater()
+            for button in buttons:
+                if button is not None:
+                    button.setEnabled(True)
+            if cancelled:
+                self.statusBar().clearMessage()
+                return
+            if ok:
+                self.statusBar().showMessage(f"{success_label}: {destination}", 6000)
+                if after:
+                    after(destination)
+            else:
+                log.error("Media export failed: %s", error[-2000:])
+                self.statusBar().clearMessage()
+                QMessageBox.warning(self, title, error or "Не удалось выполнить экспорт. См. лог.")
 
         def finished(code, status):
-            for button in (getattr(self, "copy_btn", None),
-                           getattr(self, "saveas_btn", None),
-                           getattr(self, "gif_btn", None)):
-                if button is not None:
-                    button.setEnabled(True)
-            ok = (status == QProcess.NormalExit and code == 0
-                  and Path(destination).exists() and Path(destination).stat().st_size > 0)
-            if cleanup_source:
-                try:
-                    Path(cleanup_source).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            if ok:
-                self.statusBar().showMessage(f"GIF сохранён: {destination}", 6000)
-            else:
-                err = bytes(proc.readAllStandardError()).decode("utf-8", "replace")
-                log.error("GIF export failed:\n%s", err[-2000:])
-                QMessageBox.warning(self, "Экспорт GIF",
-                                    "Не удалось создать GIF. Подробности записаны в лог.")
+            ok = status == QProcess.NormalExit and code == 0
+            err = "" if ok else bytes(proc.readAllStandardError()).decode("utf-8", "replace")
+            settle(ok, "" if ok else "Не удалось выполнить экспорт. См. лог.\n" + err[-500:])
 
         def failed(error):
-            if error != QProcess.FailedToStart:
-                return
-            for button in (getattr(self, "copy_btn", None),
-                           getattr(self, "saveas_btn", None),
-                           getattr(self, "gif_btn", None)):
-                if button is not None:
-                    button.setEnabled(True)
-            if cleanup_source:
-                Path(cleanup_source).unlink(missing_ok=True)
-            QMessageBox.warning(self, "Экспорт GIF", proc.errorString())
+            if error == QProcess.FailedToStart:
+                settle(False, f"Не удалось запустить ffmpeg:\n{proc.errorString()}")
 
         proc.finished.connect(finished)
         proc.errorOccurred.connect(failed)
-        self._gif_export_proc = proc
-        proc.start()
-
-    def _export(self, dst: Optional[str] = None, after: Optional[Callable[[str], None]] = None):
-        if isinstance(dst, bool):   # сигнал clicked шлёт checked(bool) — игнорируем
-            dst = None
-        ff = ffmpeg_path()
-        if not ff:
-            QMessageBox.warning(self, "ffmpeg", "ffmpeg.exe не найден.")
-            return
-        if dst is None:
-            dst = str(_rec_tmp_dir() / f"export_{time.strftime('%H-%M-%S')}.mp4")
-
-        censors = self.censor.to_native(self._native_w, self._native_h)
-        t_in = self._in_ms / 1000.0
-        t_out = (self._out_ms if self._out_ms > 0 else self._duration_ms) / 1000.0
-        cmd = build_export_cmd(self.src, dst, t_in, t_out, censors,
-                               self._overlay_png, (self._native_w, self._native_h))
-
-        for _b in (getattr(self, "copy_btn", None), getattr(self, "saveas_btn", None),
-                   getattr(self, "gif_btn", None)):
-            if _b is not None:
-                _b.setEnabled(False)
-        self.statusBar().showMessage("Обработка видео (ffmpeg)…")
-
-        proc = QProcess(self)
-        if sys.platform.startswith("win"):
-            try:
-                proc.setCreateProcessArgumentsModifier(
-                    lambda a: setattr(a, "flags", a.flags | _CREATE_NO_WINDOW))
-            except Exception:
-                pass
-        proc.setProgram(cmd[0]); proc.setArguments(cmd[1:])
-
-        def done(code, status):
-            for _b in (getattr(self, "copy_btn", None), getattr(self, "saveas_btn", None),
-                       getattr(self, "gif_btn", None)):
-                if _b is not None:
-                    _b.setEnabled(True)
-            # Код выхода проверяем обязательно: при сохранении поверх старого
-            # файла он существует, даже если ffmpeg упал.
-            ok = (status == QProcess.NormalExit and code == 0
-                  and Path(dst).exists() and Path(dst).stat().st_size > 0)
-            if ok:
-                self.statusBar().showMessage(f"Готово: {dst}", 5000)
-                if after:
-                    after(dst)
-                else:
-                    put_file_on_clipboard(dst)
-            else:
-                err = bytes(proc.readAllStandardError()).decode("utf-8", "ignore")
-                log.error("export failed:\n%s", err[-2000:])
-                QMessageBox.warning(self, "Экспорт", "Не удалось выполнить экспорт. См. лог.")
-
-        def failed(err):
-            # finished не приходит, если ffmpeg не запустился, — кнопки остались бы серыми.
-            if err != QProcess.FailedToStart:
-                return
-            for _b in (getattr(self, "copy_btn", None), getattr(self, "saveas_btn", None),
-                       getattr(self, "gif_btn", None)):
-                if _b is not None:
-                    _b.setEnabled(True)
-            log.error("export: ffmpeg failed to start: %s", proc.errorString())
-            self.statusBar().clearMessage()
-            QMessageBox.warning(self, "Экспорт", f"Не удалось запустить ffmpeg:\n{proc.errorString()}")
-
-        proc.finished.connect(done)
-        proc.errorOccurred.connect(failed)
-        self._export_proc = proc
         proc.start()
 
     def closeEvent(self, e):
@@ -11864,13 +11880,17 @@ class VideoEditorWindow(QMainWindow):
             if res != QMessageBox.Yes:
                 e.ignore()
                 return
-            try:
-                proc.finished.disconnect()
-                proc.errorOccurred.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            proc.kill()
-            proc.waitForFinished(2000)
+            # Keep the finished handler connected so both the stage and any
+            # intermediate GIF input are removed without publishing a partial file.
+            # A nested confirmation dialog may let the first stage finish
+            # and start GIF conversion. Re-read the current process.
+            proc = self._export_proc
+            if proc is not None and proc.state() != QProcess.NotRunning:
+                self._export_cancelled = True
+                proc.kill()
+                if not proc.waitForFinished(2000) and self._export_proc is proc:
+                    e.ignore()
+                    return
         super().closeEvent(e)
 
 def _fmt(ms: int) -> str:
