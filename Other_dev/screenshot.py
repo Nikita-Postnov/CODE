@@ -333,17 +333,12 @@ def remember_capture_target(target: str) -> bool:
 
 
 def preferred_capture_mode(initial_mode: str) -> str:
-    """Обычный PrintScreen восстанавливает оба выбора; отдельные команды — своё действие."""
-    preferences = load_capture_preferences()
+    """Действие задаёт команда захвата, объект сохраняется между вызовами."""
     mode_cls = SelectionOverlay
-    if initial_mode == mode_cls.MODE_SHOT:
+    if initial_mode in (mode_cls.MODE_SHOT, mode_cls.MODE_RECORD, mode_cls.MODE_OCR):
         return (mode_cls.mode_for_choice(
-            preferences["capture_kind"], preferences["capture_target"])
+            initial_mode, load_capture_preferences()["capture_target"])
             or initial_mode)
-    if initial_mode in (mode_cls.MODE_RECORD, mode_cls.MODE_OCR):
-        kind = "record" if initial_mode == mode_cls.MODE_RECORD else "ocr"
-        return (mode_cls.mode_for_choice(kind, preferences["capture_target"])
-                or initial_mode)
     return initial_mode
 
 
@@ -8559,7 +8554,7 @@ class Launcher(QMainWindow):
         v.addWidget(self.history_enabled_check)
 
         info = QLabel(
-            "Горячие клавиши: PrintScreen — выбор действия и объекта; "
+            "Горячие клавиши: PrintScreen — скриншот (Tab — видео/текст); "
             "Shift+PrintScreen — OCR в буфер обмена. "
             "Ctrl+Shift+F11 — повторить область в буфер, "
             "Ctrl+Shift+F12 — сохранить, "
