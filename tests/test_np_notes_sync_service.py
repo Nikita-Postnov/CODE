@@ -180,6 +180,61 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(device_b.apply_staged_remote_updates([self.note_id]), [])
         self.assertEqual(json.loads(imported[0].read_text())["content"], "v1")
 
+    def test_corrupt_remote_note_does_not_block_healthy_incoming_notes(self):
+        # Corrupt ciphertext sorts ahead of the healthy upload on the server.
+        damaged_id = "00000000-0000-0000-0000-000000000001"
+        self.remote.remote[damaged_id] = (b"corrupt-envelope", "f" * 40)
+        self.service._send(self.note_id)
+        second_root = Path(self.temp.name) / "partial_receive_device"
+        second_notes = second_root / "Notes"
+        second_notes.mkdir(parents=True)
+        device_b = EncryptedOutboundService(
+            second_root / "state", second_notes, "fake", "fake",
+            "fake-token", "synthetic long secret phrase",
+        )
+        device_b.transport = self.remote
+        self.assertFalse(device_b.worker.sync_once())
+        self.assertEqual(device_b.worker.state, "retry_pending")
+        self.assertEqual(device_b.worker.last_failure, "Получение: SyncSecurityError")
+        self.assertIsNone(device_b._known_sha(damaged_id))
+        self.assertIsNone(device_b._digest(damaged_id))
+        self.assertEqual(device_b._known_sha(self.note_id), self.remote.remote[self.note_id][1])
+        imported = list(second_notes.glob("*/note.json"))
+        self.assertEqual(len(imported), 1)
+        self.assertEqual(json.loads(imported[0].read_text())["uuid"], self.note_id)
+        self.assertEqual(device_b.received_count, 1)
+        # Repeat failures remain visible without duplicating the healthy note.
+        self.assertFalse(device_b.worker.sync_once())
+        self.assertEqual(device_b.worker.state, "retry_pending")
+        self.assertEqual(device_b.received_count, 1)
+        self.assertEqual(len(list(second_notes.glob("*/note.json"))), 1)
+        self.assertIsNone(device_b._known_sha(damaged_id))
+
+    def test_incoming_transport_error_still_fails_closed(self):
+        failing_id = "00000000-0000-0000-0000-000000000001"
+        self.remote.remote[failing_id] = (b"network fixture", "f" * 40)
+        self.service._send(self.note_id)
+        second_root = Path(self.temp.name) / "network_receive_device"
+        second_notes = second_root / "Notes"
+        second_notes.mkdir(parents=True)
+        device_b = EncryptedOutboundService(
+            second_root / "state", second_notes, "fake", "fake",
+            "fake-token", "synthetic long secret phrase",
+        )
+        device_b.transport = self.remote
+        read = self.remote.read
+
+        def fail_first(note_id):
+            if note_id == failing_id:
+                raise ConnectionError("synthetic network failure")
+            return read(note_id)
+
+        self.remote.read = fail_first
+        self.assertFalse(device_b.worker.sync_once())
+        self.assertEqual(device_b.worker.state, "retry_pending")
+        self.assertEqual(device_b.worker.last_failure, "Получение: ConnectionError")
+        self.assertEqual(list(second_notes.glob("*/note.json")), [])
+
     def test_conflict_can_be_restored_as_non_destructive_copy(self):
         from noteapp.incoming_sync import restore_conflict_as_copy
         self.service._send(self.note_id)

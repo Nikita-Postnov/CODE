@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
-from .encrypted_sync import GitHubTransport, SyncConflict, seal, unseal
+from .encrypted_sync import GitHubTransport, SyncConflict, SyncSecurityError, seal, unseal
 from .offline_sync import OfflineSyncQueue, OfflineSyncWorker
 from .sync_snapshot import pack_note, UnsafeSnapshot
 from .incoming_sync import import_new_note, stage_conflict, restore_conflict_as_copy, IncomingConflict
@@ -389,64 +389,75 @@ class EncryptedOutboundService:
         """Import absent notes only; quarantine all divergent remote revisions."""
         self.transport.assert_private()
         remote_deleted = self._receive_tombstones()
+        first_failure = None
         for note_id in self.transport.list_note_ids():
-            if note_id in remote_deleted or self._folder_in_trash(note_id) is not None:
-                continue
-            encrypted, sha = self.transport.read(note_id)
-            if encrypted is None or sha is None:
-                continue
-            known = self._known_sha(note_id)
-            if known == sha:
-                continue
-            folder = self._find_folder(note_id)
-            if folder is not None:
-                if known is None:
-                    # Another device can already have identical note data.
-                    local_plain = pack_note(folder, note_id)
-                    if unseal(encrypted, self.passphrase, note_id) == local_plain:
-                        self._remember_sha(note_id, sha)
-                        self._remember_digest(
-                            note_id, hashlib.sha256(local_plain).hexdigest()
+            try:
+                if note_id in remote_deleted or self._folder_in_trash(note_id) is not None:
+                    continue
+                encrypted, sha = self.transport.read(note_id)
+                if encrypted is None or sha is None:
+                    continue
+                known = self._known_sha(note_id)
+                if known == sha:
+                    continue
+                folder = self._find_folder(note_id)
+                if folder is not None:
+                    if known is None:
+                        # Another device can already have identical note data.
+                        local_plain = pack_note(folder, note_id)
+                        if unseal(encrypted, self.passphrase, note_id) == local_plain:
+                            self._remember_sha(note_id, sha)
+                            self._remember_digest(
+                                note_id, hashlib.sha256(local_plain).hexdigest()
+                            )
+                            continue
+                    # Existing revisions can advance automatically ONLY when
+                    # this disk snapshot equals the previously acknowledged one.
+                    baseline = self._digest(note_id)
+                    try:
+                        local_clean = (
+                            known is not None and baseline is not None
+                            and hashlib.sha256(pack_note(folder, note_id)).hexdigest()
+                                == baseline
                         )
-                        continue
-                # Existing revisions can advance automatically ONLY when
-                # this disk snapshot equals the previously acknowledged one.
-                baseline = self._digest(note_id)
-                try:
-                    local_clean = (
-                        known is not None and baseline is not None
-                        and hashlib.sha256(pack_note(folder, note_id)).hexdigest()
-                            == baseline
-                    )
-                except (OSError, ValueError, UnsafeSnapshot):
-                    local_clean = False
-                if local_clean:
-                    pending = stage_pending_update(
-                        self.state_directory, note_id, sha, encrypted
-                    )
-                    # Never apply filesystem changes from the sync worker.
-                    for obsolete in pending.parent.glob("*.enc"):
-                        if obsolete != pending:
-                            obsolete.unlink(missing_ok=True)
-                else:
+                    except (OSError, ValueError, UnsafeSnapshot):
+                        local_clean = False
+                    if local_clean:
+                        pending = stage_pending_update(
+                            self.state_directory, note_id, sha, encrypted
+                        )
+                        # Never apply filesystem changes from the sync worker.
+                        for obsolete in pending.parent.glob("*.enc"):
+                            if obsolete != pending:
+                                obsolete.unlink(missing_ok=True)
+                    else:
+                        stage_conflict(self.state_directory, note_id, sha, encrypted)
+                    continue
+                if known is not None:
+                    # A locally deleted existing note must not be resurrected.
                     stage_conflict(self.state_directory, note_id, sha, encrypted)
-                continue
-            if known is not None:
-                # A locally deleted existing note must not be resurrected.
-                stage_conflict(self.state_directory, note_id, sha, encrypted)
-                continue
-            # Incoming new UUID: never overwrite any local folder.
-            import_new_note(
-                self.repository_root, self.state_directory, note_id,
-                encrypted, self.passphrase,
-            )
-            self._remember_sha(note_id, sha)
-            self._remember_digest(
-                note_id, hashlib.sha256(
-                    unseal(encrypted, self.passphrase, note_id)
-                ).hexdigest()
-            )
-            self.received_count += 1
+                    continue
+                # Incoming new UUID: never overwrite any local folder.
+                import_new_note(
+                    self.repository_root, self.state_directory, note_id,
+                    encrypted, self.passphrase,
+                )
+                self._remember_sha(note_id, sha)
+                self._remember_digest(
+                    note_id, hashlib.sha256(
+                        unseal(encrypted, self.passphrase, note_id)
+                    ).hexdigest()
+                )
+                self.received_count += 1
+            except (SyncSecurityError, UnsafeSnapshot, IncomingConflict) as exc:
+                # A bad individual ciphertext/snapshot must not indefinitely
+                # block all other notes. Do not acknowledge that revision.
+                if first_failure is None:
+                    first_failure = exc
+        if first_failure is not None:
+            # Preserve the worker's sanitized error category and retry state;
+            # successful notes above remain durably acknowledged.
+            raise first_failure
         return True
 
     def apply_staged_remote_updates(self, protected_ids=()):
