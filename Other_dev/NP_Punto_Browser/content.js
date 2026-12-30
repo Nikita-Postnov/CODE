@@ -96,6 +96,16 @@
         return field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement;
     }
 
+    function fieldStillFocused(field) {
+        if (field.isConnected === false ||
+            (typeof document.hasFocus === "function" && !document.hasFocus())) return false;
+        // document.activeElement points to the host of a focused Shadow DOM input.
+        const root = field.getRootNode?.() || document;
+        const active = root.activeElement;
+        return active === undefined || active === field ||
+            (!!active && !!field.contains?.(active));
+    }
+
     function dispatchInput(field, text) {
         field.dispatchEvent(new InputEvent("input", {
             bubbles: true, composed: true, inputType: "insertReplacementText", data: text,
@@ -358,10 +368,11 @@
         // обработчиков ввода редактора (ProseMirror/React и прочие).
         setTimeout(() => {
             if (applyingCorrection || !(settings.enabled || settings.rulesEnabled) ||
-                disabledOnThisSite()) return;
+                !fieldStillFocused(field)) return;
             try {
-                const active = document.activeElement;
-                if (active && active !== field && !field.contains(active)) return;
+                // A page may disable, detach or protect the field in its native input
+                // handler before the deferred expansion runs.
+                if (editingTarget({target: field}) !== field) return;
                 replaceAfterNativeInput(field, separator);
             } catch (_error) {
                 // Никакой отправки введённого текста или тихой перезаписи.
@@ -472,13 +483,8 @@
     }
 
     function manualLayoutStillValid(pending) {
-        if (pendingManualLayout !== pending || Date.now() - pending.when > 2500 ||
-            pending.field.isConnected === false ||
-            (typeof document.hasFocus === "function" && !document.hasFocus())) return false;
-        const root = pending.field.getRootNode?.() || document;
-        const active = root.activeElement;
-        return active === undefined || active === pending.field ||
-            (!!active && !!pending.field.contains?.(active));
+        return pendingManualLayout === pending && Date.now() - pending.when <= 2500 &&
+            fieldStillFocused(pending.field);
     }
 
     function attemptManualLayout(pending) {

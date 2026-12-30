@@ -192,6 +192,23 @@ class EnhancedSettingsTests(unittest.TestCase):
 
 
 class KeyboardTests(unittest.TestCase):
+    def test_auto_replace_does_not_report_success_when_edit_ignores_message(self):
+        with patch.object(punto, "_read_edit_full_text", return_value="ghbdtn "), \
+             patch.object(punto, "_edit_get_sel", return_value=(7, 7)), \
+             patch.object(punto, "_try_get_selected_text_from_edit", return_value="ghbdtn"), \
+             patch.object(punto, "_sendmsg_ok", return_value=True):
+            self.assertFalse(punto._replace_range_in_edit_safely(
+                101, 0, 6, "ghbdtn", "привет", 7))
+
+    def test_auto_replace_verifies_new_text_and_restores_caret(self):
+        with patch.object(punto, "_read_edit_full_text", side_effect=["ghbdtn ", "привет "]), \
+             patch.object(punto, "_edit_get_sel", return_value=(7, 7)), \
+             patch.object(punto, "_try_get_selected_text_from_edit", return_value="ghbdtn"), \
+             patch.object(punto, "_sendmsg_ok", return_value=True) as send:
+            self.assertTrue(punto._replace_range_in_edit_safely(
+                101, 0, 6, "ghbdtn", "привет", 7))
+        self.assertEqual(send.call_args.args, (101, punto.EM_SETSEL, 7, 7))
+
     def test_space_is_scheduled_after_target_has_processed_character(self):
         worker = Mock()
         idle = Mock()

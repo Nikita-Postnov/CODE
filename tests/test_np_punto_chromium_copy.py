@@ -143,5 +143,92 @@ class ChromeFocusTests(unittest.TestCase):
         collapse.assert_not_called()
 
 
+class SelectionAndHistoryFocusTests(unittest.TestCase):
+    def test_paste_aborts_when_focus_changes_while_clipboard_is_waiting(self):
+        windows = Mock()
+        windows.GetForegroundWindow.side_effect = [101, 303]
+        with patch.object(punto, "user32", windows), \
+             patch.object(punto, "_get_focused_control_hwnd", return_value=202), \
+             patch.object(punto, "_clipboard_set_text") as copy, \
+             patch.object(punto, "_press_combo_ctrl") as paste, \
+             patch.object(punto, "_settings", punto.Settings(replace_method="paste")):
+            result = punto._replace_selection_with_text("привет", punto.Timings())
+        self.assertIsNone(result)
+        copy.assert_called_once()
+        paste.assert_not_called()
+
+    def test_selected_conversion_keeps_normal_path_if_focus_is_unchanged(self):
+        windows = Mock()
+        windows.GetForegroundWindow.return_value = 101
+        windows.GetClipboardSequenceNumber.return_value = 55
+        with patch.object(punto, "user32", windows), \
+             patch.object(punto, "_get_focused_control_hwnd", return_value=202), \
+             patch.object(punto, "_clipboard_guard", fake_clipboard_guard), \
+             patch.object(punto, "_press_combo_ctrl"), \
+             patch.object(punto, "_wait_for_new_clipboard_text", return_value="ghbdtn"), \
+             patch.object(punto, "_replace_selection_with_text", return_value=False) as replace, \
+             patch.object(punto, "_select_last_chars") as select:
+            changed = Mock()
+            punto._transform_selection_via_clipboard(
+                punto.Timings(), punto.convert_keyboard_layout, changed)
+        replace.assert_called_once()
+        select.assert_called_once()
+        changed.assert_called_once_with("привет")
+
+    def test_before_caret_does_not_report_conversion_after_aborted_paste(self):
+        windows = Mock()
+        windows.GetForegroundWindow.return_value = 101
+        windows.GetClipboardSequenceNumber.return_value = 55
+        with patch.object(punto, "user32", windows), \
+             patch.object(punto, "_get_focused_control_hwnd", return_value=202), \
+             patch.object(punto, "_clipboard_guard", fake_clipboard_guard), \
+             patch.object(punto, "_press_combo_ctrl"), \
+             patch.object(punto, "_press_combo_shift"), \
+             patch.object(punto, "_wait_for_new_clipboard_text", return_value="ghbdtn"), \
+             patch.object(punto, "_replace_selection_with_text", return_value=None), \
+             patch.object(punto.time, "sleep"):
+            self.assertIsNone(punto._transform_run_before_caret_via_clipboard(
+                punto.Timings(), punto.convert_keyboard_layout))
+
+    def test_selected_conversion_aborts_when_focus_changes_during_copy(self):
+        windows = Mock()
+        windows.GetForegroundWindow.side_effect = [101, 101, 303]
+        windows.GetClipboardSequenceNumber.return_value = 55
+        with patch.object(punto, "user32", windows), \
+             patch.object(punto, "_get_focused_control_hwnd", return_value=202), \
+             patch.object(punto, "_clipboard_guard", fake_clipboard_guard), \
+             patch.object(punto, "_press_combo_ctrl"), \
+             patch.object(punto, "_wait_for_new_clipboard_text", return_value="ghbdtn"), \
+             patch.object(punto, "_replace_selection_with_text") as replace, \
+             patch.object(punto, "_select_last_chars") as select:
+            changed = Mock()
+            punto._transform_selection_via_clipboard(
+                punto.Timings(), punto.convert_keyboard_layout, changed)
+        replace.assert_not_called()
+        select.assert_not_called()
+        changed.assert_not_called()
+
+    def test_history_does_not_paste_if_original_window_cannot_be_focused(self):
+        self.check_history_paste([303], copied=False, pasted=False)
+
+    def test_history_does_not_paste_into_another_window_after_clipboard_write(self):
+        self.check_history_paste([101, 303], copied=True, pasted=False)
+
+    def test_history_pastes_normally_when_target_remains_foreground(self):
+        self.check_history_paste([101, 101], copied=True, pasted=True)
+
+    def check_history_paste(self, foreground, *, copied, pasted):
+        windows = Mock()
+        windows.GetForegroundWindow.side_effect = foreground
+        with patch.object(punto, "user32", windows), \
+             patch.object(punto, "_force_foreground_window"), \
+             patch.object(punto, "_clipboard_set_text") as copy, \
+             patch.object(punto, "_press_combo_ctrl") as paste, \
+             patch.object(punto.time, "sleep"):
+            punto._paste_history_item(punto.ClipboardItem("text", text="test"), 101)
+        self.assertEqual(copy.called, copied)
+        self.assertEqual(paste.called, pasted)
+
+
 if __name__ == "__main__":
     unittest.main()
