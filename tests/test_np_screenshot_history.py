@@ -61,11 +61,13 @@ class HistoryStorageTests(unittest.TestCase):
         self.assertFalse(shot.load_capture_preferences()["history_enabled"])
         self.assertEqual(shot.SCREENSHOT_HISTORY_SETTINGS.read_text(encoding="utf-8"), "{not json")
 
-    def test_capture_action_and_target_restore_after_restarting_capture(self):
+    def test_capture_action_is_requested_and_target_restored_after_restarting_capture(self):
         self.assertTrue(shot.remember_capture_selection("ocr", "window"))
         self.assertEqual(shot.load_capture_preferences()["capture_kind"], "ocr")
         self.assertEqual(shot.load_capture_preferences()["capture_target"], "window")
         self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_SHOT),
+                         shot.SelectionOverlay.MODE_WINDOW)
+        self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_OCR),
                          shot.SelectionOverlay.MODE_OCR_WINDOW)
         self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_RECORD),
                          shot.SelectionOverlay.MODE_RECORD_WINDOW)
@@ -73,11 +75,11 @@ class HistoryStorageTests(unittest.TestCase):
                          shot.SelectionOverlay.MODE_WINDOW)
 
     def test_screen_target_is_persisted_with_all_actions(self):
-        for kind, mode in (("shot", "screen"), ("record", "record_screen"), ("ocr", "ocr_screen")):
+        for kind in ("shot", "record", "ocr"):
             with self.subTest(kind=kind):
                 self.assertTrue(shot.remember_capture_selection(kind, "screen"))
                 self.assertEqual(shot.load_capture_preferences()["capture_target"], "screen")
-                self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_SHOT), mode)
+                self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_SHOT), "screen")
                 self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_RECORD), "record_screen")
                 self.assertEqual(shot.preferred_capture_mode(shot.SelectionOverlay.MODE_OCR), "ocr_screen")
 
@@ -404,16 +406,35 @@ class CaptureRoutingTests(unittest.TestCase):
             finally:
                 overlay.dispose()
 
-    def test_new_printscreen_uses_saved_action_and_target(self):
-        shot.remember_capture_selection("ocr", "window")
+    def test_printscreen_and_shift_printscreen_start_in_requested_mode(self):
         modes = []
+
         def record_initial_mode(overlay):
             modes.append(overlay.mode)
+            self.assertTrue(overlay.switchable)
+            # Selecting either action must not poison the next ordinary capture.
+            overlay.choose_bar_button("kind:record")
+            self.assertEqual(overlay.capture_kind(), "record")
+            overlay.choose_bar_button("kind:ocr")
+            self.assertEqual(overlay.capture_kind(), "ocr")
             return None
+
+        # Use the actual callbacks registered by the launcher.
+        with patch.object(shot.sys, "platform", "win32"), \
+             patch.object(shot, "_WinHotkey") as hotkey:
+            self.launcher._install_global_hotkey()
+        _, normal, ocr = hotkey.call_args.args
+
         with patch.object(shot, "_run_selection", side_effect=record_initial_mode), \
-             patch.object(shot.SelectionOverlay, "mode_enabled", return_value=True):
-            self.assertIsNone(shot.run_capture_flow(shot.SelectionOverlay.MODE_SHOT))
-        self.assertEqual(modes, [shot.SelectionOverlay.MODE_OCR_WINDOW])
+             patch.object(shot.SelectionOverlay, "mode_enabled", return_value=True), \
+             patch.object(shot, "list_capturable_windows", return_value=[]), \
+             patch.object(shot.QTimer, "singleShot", side_effect=lambda delay, cb: cb()):
+            for previous_kind in ("ocr", "record"):
+                shot.remember_capture_selection(previous_kind, "window")
+                normal()
+                ocr()
+                normal()
+        self.assertEqual(modes, ["window", "ocr_window", "window"] * 2)
 
     def test_normal_printscreen_still_opens_editor_and_does_not_archive(self):
         with patch.object(shot, "run_capture_flow", return_value=sample_image()), \
